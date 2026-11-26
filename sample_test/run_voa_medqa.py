@@ -1,0 +1,234 @@
+#!/usr/bin/env python
+"""MedQA 대화형 샘플(medqa_dev_convo_sample8.jsonl)로 Value_of_answer(VoA) 를 돌리는 실행기.
+
+    cd Triage-QG/sample_test
+    python run_voa_medqa.py                      # gpt-6-luna (reasoning.effort=none), question_type=close
+    python run_voa_medqa.py --question_type open # doctor_llm, sub_answer_llm 에게 선택지를 보여 주지 않음
+    python run_voa_medqa.py --mock               # API 없이 코드 경로만 점검
+
+데이터·환자·모델 호출은 run_uot_medqa.py 와 같고, 다음 질문을 고르는 방식만 다르다 (voa_method.py).
+
+한 케이스의 흐름
+  1. context[0] + question 으로 시작한다 (close 이면 doctor_llm 과 sub_answer_llm 이 선택지도 본다)
+  2. 매 턴 doctor_llm 이 판단하기 충분하면 답하고, 아니면 새 질문을 (n_sub_q - 이월된 answered_q 수)개 만든다
+  3. 새 질문마다 patient_llm 이 기록을 보고 답한다 (mean_tf: yes / no / not_recorded)
+     not_recorded 질문은 no_recorded 목록에 넣어 다음 질문 생성 때 doctor_llm 에게 알려 준다
+  4. yes/no 응답을 받은 질문마다 sub_answer_llm 으로 정답 확신도를 구해
+     delta_of_confidence = t_after_confidence - t_before_confidence 가 최대인 질문을 채택한다
+     (확신도: close = 선택지 글자의 확률, open = 선택지 없이 생성한 답의 토큰 평균 확률)
+     close 의 기본 지표 switch_margin 은 예상 정답이 t-1 시점과 달라진 후보에 대해
+     t 시점 답의 확신도 + (t-1 예상 정답의 확신도가 줄어든 양) 을 delta 로 쓴다
+  5. 채택되지 않은 yes/no 질문(answered_q)은 다음 턴에 다시 비교한다. not_recorded 질문은 이월하지 않는다
+  6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈추고, 마지막 정보에서 sub_answer_llm 이 낸 예상 정답을
+     최종 답으로 확정한다
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import llm_client                                              # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, load_cases, resolve_data_path   # noqa: E402
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Value_of_answer on MedQA convo samples")
+    g = ap.add_argument_group("data / output")
+    g.add_argument("--data", default=DEFAULT_DATA,
+                   help=f"데이터 파일. 상대 경로는 {DATA_ROOT} 기준 (절대 경로도 가능)")
+    g.add_argument("--limit", type=int, default=None, help="앞에서 N건만")
+    g.add_argument("--ids", nargs="*", default=None, help="이 id 만 실행")
+    g.add_argument("--out_dir", default=str(HERE / "results"))
+    g.add_argument("--exp_name", default=None)
+    g.add_argument("--env_file", default=str(HERE / ".env"))
+
+    g = ap.add_argument_group("model")
+    g.add_argument("--model", default=None, help="doctor_llm 모델. 기본 UOT_MODEL 또는 gpt-6-luna")
+    g.add_argument("--patient_model", default=None, help="patient_llm 모델. 기본은 --model 과 같음")
+    g.add_argument("--sub_answer_model", default=None, help="sub_answer_llm 모델. 기본은 --model 과 같음")
+    g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
+    g.add_argument("--doctor_temperature", type=float, default=0.5)
+    g.add_argument("--patient_temperature", type=float, default=0.0)
+    g.add_argument("--sub_answer_temperature", type=float, default=0.0)
+    g.add_argument("--max_calls_per_case", type=int, default=400, help="모델(역할)별 케이스당 호출 상한")
+    g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (API 키 불필요)")
+    g.add_argument("--mock_no_logprobs", action="store_true", help="--mock 에서 logprobs 미지원 상황을 흉내 냄")
+
+    g = ap.add_argument_group("Value_of_answer")
+    g.add_argument("--max_turn", type=int, default=10)
+    g.add_argument("--n_sub_q", "--n_question", dest="n_sub_q", type=int, default=3,
+                   help="한 턴에 비교할 질문 수 K. 새로 만드는 질문 수 = K - 이월된 answered_q 수")
+    g.add_argument("--question_type", choices=["close", "open"], default="close",
+                   help="close: doctor_llm 과 sub_answer_llm 이 선택지를 봄 / "
+                        "open: 둘 다 선택지를 보지 않음 (최종 답을 채점할 때만 선택지와 맞춤)")
+    g.add_argument("--min_turn", type=int, default=0,
+                   help="질문을 이 개수만큼 채택하기 전에는 doctor_llm 의 답변(조기 종료)을 허용하지 않음")
+
+    g = ap.add_argument_group("정답 확신도 (sub_answer_llm)")
+    g.add_argument("--confidence_metric",
+                   choices=["switch_margin", "max_prob", "prev_answer", "post_answer", "entropy"], default=None,
+                   help="기본: close 는 switch_margin, open 은 max_prob. "
+                        "switch_margin: 예상 정답이 t-1 과 같으면 max_prob 와 같고, 달라지면 "
+                        "t 답의 확신도 + t-1 예상 정답의 확신도 감소량 (close 전용) / "
+                        "max_prob: 각 시점 예상 정답의 확률 (close: 선택지 글자 확률, open: 답 토큰 평균 확률) / "
+                        "prev_answer: t-1 예상 정답을 고정한 확률 / post_answer: t 예상 정답을 고정한 확률 "
+                        "(둘 다 close 전용, EIS 코드처럼 같은 토큰을 비교) / "
+                        "entropy: 엔트로피 감소 (EIG 식. close: 선택지 분포, open: 답 토큰 위치별 평균)")
+    g.add_argument("--confidence_mode", choices=["auto", "logprob", "verbalized"], default="auto",
+                   help="logprob: sub_answer_llm 답 토큰의 logprobs / verbalized: 확률을 JSON 으로 말하게 함 / "
+                        "auto: logprob 을 쓰고 모델이 거부하면 verbalized 로 전환")
+    g.add_argument("--top_logprobs", type=int, default=5,
+                   help="위치마다 읽을 상위 토큰 수. gpt-6-luna 는 5 까지 (모델 상한을 넘으면 상한으로 줄여 다시 요청)")
+
+    g = ap.add_argument_group("환자")
+    g.add_argument("--answer_type", choices=["tf", "mean_tf"], default="mean_tf",
+                   help="mean_tf: yes/no/not_recorded (not_recorded 는 후보에서 빼고 no_recorded 목록으로) / "
+                        "tf: yes/no (기록에 없는 내용도 No → 후보가 됨)")
+    g.add_argument("--patient_sources", nargs="+", choices=["facts_old", "atomic_facts", "context0"],
+                   default=["facts_old"], help="환자가 답할 때 보는 정보")
+    args = ap.parse_args()
+    if args.confidence_metric is None:
+        args.confidence_metric = "switch_margin" if args.question_type == "close" else "max_prob"
+    from voa_method import unsupported_setting
+    problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
+    if problem:
+        ap.error(problem)
+    return args
+
+
+def summarize(records):
+    n = max(len(records), 1)
+    mean = lambda key: sum(r.get(key, 0) or 0 for r in records) / n
+
+    def mean_known(key):                                     # 값이 있는 케이스만 평균 (open 에서는 없는 값이 있다)
+        vals = [r[key] for r in records if r.get(key) is not None]
+        return (sum(vals) / len(vals)) if vals else None
+
+    deltas = [s["delta_of_confidence"] for r in records for s in r.get("selected_qa", [])]
+    return {
+        "n_cases": len(records), "n_errors": sum("error" in r for r in records),
+        "accuracy": mean("correct"),                         # 최종 답 = 마지막 정보에서 sub_answer_llm 의 예상 정답
+        # doctor_llm 이 ANSWER 로 낸 글자가 최종 답과 같았던 비율 (close 에서 doctor_llm 이 답을 낸 케이스만. 비교용)
+        "doctor_agreement": mean_known("doctor_agrees"),
+        "mean_answer_changes": mean("n_answer_changes"),     # 채택한 질문으로 예상 정답이 바뀐 횟수
+        "mean_turns": mean("n_turns"), "mean_selected_questions": mean("n_selected"),
+        "mean_patient_questions": mean("n_patient_questions"),
+        "mean_yes": mean("n_yes"), "mean_no": mean("n_no"), "mean_not_recorded": mean("n_not_recorded"),
+        "mean_initial_confidence": mean_known("initial_confidence"),
+        "mean_final_confidence": mean_known("final_confidence"),
+        "mean_initial_gold_prob": mean_known("initial_gold_prob"),      # close 전용
+        "mean_final_gold_prob": mean_known("final_gold_prob"),
+        "mean_delta_of_confidence_selected": (sum(deltas) / len(deltas)) if deltas else None,
+        "min_option_mass": min((r["min_option_mass"] for r in records if r.get("min_option_mass") is not None),
+                               default=None),                           # close 전용
+        "stop_reasons": dict(Counter(r.get("stop_reason") for r in records)),
+    }
+
+
+def main():
+    args = parse_args()
+    data_path = resolve_data_path(args.data)                 # 결과 폴더를 만들기 전에 파일부터 확인
+    loaded = llm_client.load_env(args.env_file)
+    model = args.model or os.getenv("UOT_MODEL") or llm_client.DEFAULT_MODEL
+    effort = args.reasoning_effort if args.reasoning_effort is not None else os.getenv(
+        "UOT_REASONING_EFFORT", llm_client.DEFAULT_REASONING_EFFORT)
+    patient_model = args.patient_model or os.getenv("UOT_PATIENT_MODEL") or model
+    sub_answer_model = args.sub_answer_model or os.getenv("VOA_SUB_ANSWER_MODEL") or model
+
+    exp = args.exp_name or (f"voa_{args.data}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
+                            f"{'mock' if args.mock else model}")
+    run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
+
+    def log(msg=""):
+        print(msg, flush=True)
+        log_fh.write(msg + "\n")
+        log_fh.flush()
+
+    if args.mock:
+        from mock_llm import MockLLM
+        doctor = patient = sub_answer = MockLLM(no_logprobs=args.mock_no_logprobs)
+    else:
+        mk = lambda m, temp: llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=temp,
+                                                  max_calls_per_case=args.max_calls_per_case)
+        doctor = mk(model, args.doctor_temperature)           # 역할마다 temperature 가 달라 따로 만든다
+        patient = mk(patient_model, args.patient_temperature)
+        sub_answer = mk(sub_answer_model, args.sub_answer_temperature)
+        log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
+            f"OPENAI_API_KEY: {'****' + doctor.api_key[-4:] if doctor.api_key else 'MISSING'}")
+        _ = doctor.client                                     # 키/패키지 문제를 시작할 때 바로 알림
+    roles = {"doctor": doctor, "patient": patient, "sub_answer": sub_answer}
+
+    import voa_method
+    task = voa_method.VoATask(args, doctor, patient, sub_answer)
+    cases = load_cases(str(data_path), args.limit, args.ids)
+    log(f"[data] {data_path}")
+    log(f"[run] {exp} | doctor={doctor.model} (T={args.doctor_temperature}) patient={patient.model} "
+        f"(T={args.patient_temperature}) sub_answer={sub_answer.model} (T={args.sub_answer_temperature}) "
+        f"reasoning_effort={effort or '-'} | cases={len(cases)} | question_type={args.question_type} "
+        f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
+        f"answer_type={args.answer_type} confidence={args.confidence_metric}/{args.confidence_mode}")
+
+    t0, records = time.time(), []
+    with open(run_dir / "dialogues.jsonl", "w", encoding="utf-8") as out:
+        for i, case in enumerate(cases, 1):
+            log(f"\n=== [{i}/{len(cases)}] id={case['id']} | {case['initial_info']}")
+            log(f"  question: {case['question']}")
+            log(f"  options: {case['options']}  (gold: {case['answer_idx']}. {case['answer']})")
+            try:
+                rec = voa_method.converse_voa(task, case, log)
+            except (Exception, llm_client.BudgetExceeded) as e:   # 한 케이스 실패가 전체를 멈추지 않게
+                log(f"  !! 실패: {type(e).__name__}: {e}")
+                log_fh.write(traceback.format_exc())
+                rec = {"id": case["id"], "method": "value_of_answer", "target": case["answer"],
+                       "answer_idx": case["answer_idx"], "error": f"{type(e).__name__}: {e}",
+                       "stop_reason": "error", "correct": False,
+                       "selected_qa": [], "notes": list(task.notes)}
+            records.append(rec)
+            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            out.flush()
+
+    uniq = {id(c): c for c in roles.values()}.values()
+    stats = {k: sum(c.stats()[k] for c in uniq) for k in ("calls", "prompt_tokens", "completion_tokens")}
+    dropped = {r: sorted(getattr(c, "_disabled", ())) for r, c in roles.items() if getattr(c, "_disabled", None)}
+    summary = {"exp_name": exp, "run_dir": str(run_dir), "data_path": str(data_path),
+               "model": doctor.model, "patient_model": patient.model, "sub_answer_model": sub_answer.model,
+               "reasoning_effort": effort, "method": "value_of_answer",
+               "question_type": args.question_type, "confidence_metric": args.confidence_metric,
+               "confidence_mode_used": task.confidence_mode, "confidence_fallback_reason": task.fallback_reason,
+               # 실제로 쓴 top_logprobs (모델 상한에 걸리면 줄어듦), 토큰 logprobs 를 받으려고 늘린 출력 토큰 한도 (0 = 늘리지 않음)
+               "top_logprobs_used": min(args.top_logprobs, getattr(sub_answer, "max_top_logprobs", None) or args.top_logprobs),
+               "logprob_min_tokens": getattr(sub_answer, "logprob_min_tokens", 0),
+               **summarize(records),
+               "llm": stats, "llm_by_role": {r: c.stats() for r, c in roles.items()} if not args.mock else None,
+               "dropped_params": dropped,                     # 모델이 거부해 빼고 호출한 파라미터 (temperature 등)
+               "elapsed_sec": round(time.time() - t0, 1), "args": vars(args)}
+    (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    log("\n================ summary ================")
+    skip = {"exp_name", "run_dir", "data_path", "model", "patient_model", "sub_answer_model", "reasoning_effort",
+            "method", "args", "llm_by_role"}
+    for k, v in summary.items():
+        if k not in skip:
+            log(f"{k:>34}: {v}")
+    if task.fallback_reason:
+        log("[주의] sub_answer_llm 이 logprobs 를 받지 않아 확신도를 verbalized(JSON 확률) 방식으로 계산했습니다.")
+    if dropped:
+        log(f"[주의] 모델이 거부해 빼고 호출한 파라미터: {dropped}")
+    log(f"결과 폴더: {run_dir}")
+    log_fh.close()
+
+
+if __name__ == "__main__":
+    main()

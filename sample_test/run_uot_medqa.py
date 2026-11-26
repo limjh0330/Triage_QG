@@ -1,0 +1,194 @@
+#!/usr/bin/env python
+"""MedQA 대화형 샘플(medqa_dev_convo_sample8.jsonl)로 UoT 를 돌리는 실행기. (원본 run.py 에 해당)
+
+    cd Triage-QG/sample_test
+    python run_uot_medqa.py                 # gpt-6-luna (reasoning.effort=none)
+    python run_uot_medqa.py --mock          # API 없이 코드 경로만 점검
+
+한 케이스의 흐름 (method.py, 원본 src/uot/method.py 와 같은 순서)
+  1. 의사는 context[0] + question 만 알고 시작. 후보 Ω = 선택지(options) 또는 LLM 이 제안한 진단(open)
+  2. 후보가 1개 남으면 질문하지 않고 그 후보를 정답으로 결정하고 끝낸다. 그 전까지 매 턴 get_guesser_response():
+       후보 2개 → 가르는 질문(tiebreak) / 초반 60% 턴 → 원본 select() / 그 외 → 진단을 직접 묻는 질문
+  3. UoT 질문에는 환자가 기록(facts_old + atomic_facts)만 보고 Yes/No 로 시작해 답하고, 그 응답으로 Ω 를 줄인다
+  4. 진단 질문이 정답이면 성공("You guessed it."), max_turn 까지 못 맞히면 실패
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import llm_client                                              # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, load_cases, resolve_data_path   # noqa: E402
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="UoT on MedQA convo samples")
+    g = ap.add_argument_group("data / output")
+    g.add_argument("--data", default=DEFAULT_DATA,
+                   help=f"데이터 파일. 상대 경로는 {DATA_ROOT} 기준 (절대 경로도 가능)")
+    g.add_argument("--limit", type=int, default=None, help="앞에서 N건만")
+    g.add_argument("--ids", nargs="*", default=None, help="이 id 만 실행")
+    g.add_argument("--out_dir", default=str(HERE / "results"))
+    g.add_argument("--exp_name", default=None)
+    g.add_argument("--env_file", default=str(HERE / ".env"))
+
+    g = ap.add_argument_group("model")
+    g.add_argument("--model", default=None, help="의사 모델. 기본 UOT_MODEL 또는 gpt-6-luna")
+    g.add_argument("--patient_model", default=None, help="환자 모델. 기본은 --model 과 같음")
+    g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
+    g.add_argument("--temperature", type=float, default=0.0)
+    g.add_argument("--max_calls_per_case", type=int, default=400)
+    g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (API 키 불필요)")
+
+    g = ap.add_argument_group("대화 흐름")
+    g.add_argument("--flow", choices=["original", "medqa"], default="original",
+                   help="original: 원본 method.py 흐름 (초반 60%% 턴만 UoT, 이후 진단을 직접 질문, 맞히면 성공) / "
+                        "medqa: 끝까지 UoT 로 질문하고 마지막에 선택지 글자로 한 번 답함")
+    g.add_argument("--no_tiebreak", action="store_true",
+                   help="후보가 2개 남았을 때 두 후보를 가르는 질문을 만들지 않음 (original 에서는 원본과 같아짐)")
+
+    g = ap.add_argument_group("UoT (원본 run.py 와 같은 이름)")
+    g.add_argument("--n_extend_layers", type=int, default=3)
+    g.add_argument("--n_potential_actions", type=int, default=3)
+    g.add_argument("--n_pruned_nodes", type=float, default=0)
+    g.add_argument("--max_turn", type=int, default=5,
+                   help="원본 MD 과제와 같은 5. original 은 앞 60%% 턴만 UoT 사용")
+
+    g = ap.add_argument_group("후보 집합 Ω")
+    g.add_argument("--candidate_mode", choices=["options", "open"], default="options",
+                   help="options: 선택지 / open: 초기 정보로 LLM 이 제안")
+    g.add_argument("--open_set_size", type=int, default=10)
+    g.add_argument("--size_to_renew", type=int, default=3, help="open: 후보가 이보다 적어지면 다시 제안받음")
+
+    g = ap.add_argument_group("환자 / 초기 정보")
+    g.add_argument("--answer_type", choices=["tf", "mean_tf"], default="mean_tf",
+                   help="tf: yes/no (기록에 없는 내용도 No, 후보 축소에 사용) / "
+                        "mean_tf: yes/no/not_recorded (기록에 없으면 후보 유지)")
+    g.add_argument("--patient_sources", nargs="+", choices=["facts_old", "atomic_facts", "context0"],
+                   default=["facts_old"], help="환자가 답할 때 보는 정보")
+    g.add_argument("--no_question_in_initial", action="store_true",
+                   help="의사의 초기 정보에서 question 을 빼고 context[0] 만 사용")
+    return ap.parse_args()
+
+
+def summarize(records, max_turn, flow):
+    n = max(len(records), 1)
+    mean = lambda key: sum(r.get(key, 0) or 0 for r in records) / n
+    out = {"flow": flow, "n_cases": len(records), "n_errors": sum("error" in r for r in records)}
+    if flow == "original":      # 원본 eval.py 의 evaluate_performance 와 같은 지표 + 첫 진단 질문 정답률
+        ok = [r for r in records if r.get("state") == 1]
+        single = [r for r in records if r.get("decided_by") == "single_candidate"]   # 후보 1개로 결정한 케이스
+        out.update({
+            "success_rate": len(ok) / n,
+            "mean_turn_in_success": (sum(r["turn"] for r in ok) / len(ok)) if ok else None,
+            "mean_turn": sum(r["turn"] if r.get("state") == 1 else max_turn for r in records) / n,
+            "single_candidate_rate": len(single) / n,
+            "single_candidate_accuracy": (sum(r["state"] == 1 for r in single) / len(single)) if single else None,
+            "first_guess_accuracy": mean("first_guess_correct"),
+            "mean_guesses": mean("n_guesses"),
+        })
+    else:
+        out.update({
+            "accuracy": mean("correct"), "accuracy_dialogue_only": mean("correct_dialogue_only"),
+            "mean_questions": mean("n_questions"),
+            "omega_single_rate": sum(r.get("prediction_source") == "uot_single" for r in records) / n,
+        })
+    out.update({"mean_uot_questions": mean("n_uot_questions"),
+                "mean_tiebreak_questions": mean("n_tiebreak_questions"),
+                "mean_yes": mean("n_yes"), "mean_no": mean("n_no"), "mean_not_recorded": mean("n_not_recorded"),
+                "gold_in_omega_final_rate": mean("gold_in_omega_final")})
+    return out
+
+
+def main():
+    args = parse_args()
+    data_path = resolve_data_path(args.data)                 # 결과 폴더를 만들기 전에 파일부터 확인
+    loaded = llm_client.load_env(args.env_file)
+    model = args.model or os.getenv("UOT_MODEL") or llm_client.DEFAULT_MODEL
+    effort = args.reasoning_effort if args.reasoning_effort is not None else os.getenv(
+        "UOT_REASONING_EFFORT", llm_client.DEFAULT_REASONING_EFFORT)
+    patient_model = args.patient_model or os.getenv("UOT_PATIENT_MODEL") or model
+
+    exp = args.exp_name or (f"uot_{args.data}_{args.flow}_{args.candidate_mode}_{args.answer_type}_"
+                            f"{'mock' if args.mock else model}")
+    run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
+    debug_fh = open(run_dir / "uot_debug.log", "w", encoding="utf-8")
+
+    def log(msg=""):
+        print(msg, flush=True)
+        log_fh.write(msg + "\n")
+        log_fh.flush()
+
+    if args.mock:
+        from mock_llm import MockLLM
+        llm = patient = MockLLM()
+    else:
+        mk = lambda m: llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=args.temperature,
+                                            max_calls_per_case=args.max_calls_per_case)
+        llm = mk(model)
+        patient = llm if patient_model == model else mk(patient_model)
+        log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
+            f"OPENAI_API_KEY: {'****' + llm.api_key[-4:] if llm.api_key else 'MISSING'}")
+        _ = llm.client                                           # 키/패키지 문제를 시작할 때 바로 알림
+
+    import method                                                # 원본 uot 패키지 import + LLM 함수 교체
+    import uot_bridge as B
+    task = B.MedQAUoTTask(args, llm, patient, debug_fh=debug_fh)
+    cases = load_cases(str(data_path), args.limit, args.ids)
+    log(f"[data] {data_path}")
+    log(f"[run] {exp} | model={llm.model} reasoning_effort={effort or '-'} patient={patient.model} | "
+        f"cases={len(cases)} | flow={args.flow} Ω={args.candidate_mode} L={args.n_extend_layers} "
+        f"K={args.n_potential_actions} max_turn={args.max_turn}"
+        + (f" (UoT 는 {int(args.max_turn * method.UOT_PHASE) - 1}턴까지)" if args.flow == "original" else "")
+        + f" tiebreak={not args.no_tiebreak} answer_type={args.answer_type}")
+    run_one = method.converse if args.flow == "original" else method.converse_medqa
+
+    t0, records = time.time(), []
+    with open(run_dir / "dialogues.jsonl", "w", encoding="utf-8") as out:
+        for i, case in enumerate(cases, 1):
+            log(f"\n=== [{i}/{len(cases)}] id={case['id']} | {case['initial_info']}")
+            log(f"  question: {case['question']}")
+            log(f"  options: {case['options']}  (target: {case['answer']})")
+            try:
+                rec = run_one(task, case, log)
+            except (Exception, llm_client.BudgetExceeded) as e:   # 한 케이스 실패가 전체를 멈추지 않게
+                log(f"  !! 실패: {type(e).__name__}: {e}")
+                debug_fh.write(traceback.format_exc())
+                rec = {"id": case["id"], "flow": args.flow, "target": case["answer"],
+                       "error": f"{type(e).__name__}: {e}", "state": -1, "turn": args.max_turn,
+                       "correct": False, "correct_dialogue_only": False, "n_questions": len(task.history),
+                       "dialogue": [{"doctor": q, "patient": a} for q, a in task.history]}
+            records.append(rec)
+            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            out.flush()
+
+    stats = llm.stats()
+    if patient is not llm:
+        stats = {k: stats[k] + patient.stats()[k] for k in stats}
+    summary = {"exp_name": exp, "run_dir": str(run_dir), "data_path": str(data_path), "model": llm.model, "patient_model": patient.model,
+               "reasoning_effort": effort, **summarize(records, args.max_turn, args.flow),
+               "llm": stats, "elapsed_sec": round(time.time() - t0, 1), "args": vars(args)}
+    (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    log("\n================ summary ================")
+    skip = {"exp_name", "run_dir", "data_path", "model", "patient_model", "reasoning_effort", "args"}
+    for k, v in summary.items():
+        if k not in skip:
+            log(f"{k:>26}: {v}")
+    log(f"결과 폴더: {run_dir}")
+    log_fh.close()
+    debug_fh.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,733 @@
+"""Value_of_answer (VoA): 환자의 실제 응답을 받아 본 뒤, 정답 확신도를 가장 크게 올린 질문을 그 턴의 질문으로 채택한다.
+
+한 케이스의 흐름 (converse_voa)
+  1. 시작 정보 = context[0] + question  (question_type=close 이면 선택지도 본다)
+  2. 매 턴 doctor_llm 이 지금까지의 정보를 보고
+       - 판단하기 충분하면 답변을 내고 끝낸다
+       - 아니면 새 질문을 (n_sub_q - 이월된 answered_q 개수)개 만든다
+  3. 새 질문마다 patient_llm 의 응답을 받는다 → t_qa   (환자는 run_uot_medqa 와 같은 프롬프트, 기본 mean_tf)
+       - yes / no        → 환자 기록에 정보가 있어 답한 질문. 후보가 된다
+       - not_recorded    → no_recorded 목록에 넣고, 다음 질문 생성 때 doctor_llm 에게 알려 다시 묻지 않게 한다
+  4. 후보(이월된 answered_q + 이번 턴의 yes/no 질문)마다 sub_answer_llm 으로 정답 확신도를 구한다
+       t_before_confidence = 지금까지의 정보만 있을 때의 확신도        (t-1 시점)
+       t_after_confidence  = 그 질문/응답을 하나 더했을 때의 확신도    (t 시점)
+       delta_of_confidence = t_after_confidence - t_before_confidence
+     (기본 지표 switch_margin: 예상 정답이 t-1 과 같으면 위 값 그대로, 달라지면 새 답의 확신도에
+      t-1 예상 정답의 확신도가 줄어든 양을 더한 값)
+     delta_of_confidence 가 최대인 질문을 채택해 정보에 더한다
+  5. 채택되지 않은 후보는 answered_q 로 남아 다음 턴에 (늘어난 정보 기준으로) 다시 비교된다.
+     answered_q 에는 환자 기록에 정보가 있어 답을 받은 질문만 들어간다 (not_recorded 질문은 이월되지 않는다)
+  6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈춘다.
+     최종 답 = 마지막 정보에서 sub_answer_llm 이 낸 예상 정답 (doctor_llm 은 언제 멈출지만 정한다)
+
+정답 확신도 (answer_confidence) — EIG / EIS 참고 코드의 get_log_probs 처럼 sub_answer_llm 의 logprobs 를 읽는다
+  prior     = sub_answer 프롬프트 + 지금까지의 정보 + question          → 다음 토큰 분포 (t_before)
+  posterior = sub_answer 프롬프트 + 지금까지의 정보 + 후보 QA + question → 다음 토큰 분포 (t_after)
+  close : sub_answer_llm 이 선택지를 보고 답 글자 1토큰을 낸다. 그 위치의 top_logprobs 로 선택지별 확률
+          P(A~D | 정보)를 만든다. 예상 정답 = 확률이 가장 큰 선택지, confidence = 그 확률
+  open  : sub_answer_llm 이 선택지 없이 짧은 답(진단명 등)을 쓴다. 예상 정답 = 생성된 답,
+          confidence = 답 토큰들의 평균 확률 exp(mean log p)  (답 길이를 보정한 값)
+"""
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Dict, List, Optional, Tuple
+
+import medqa_prompts as MP            # 환자 프롬프트 (UoT 실험과 동일)
+import voa_prompts as P
+from llm_client import LogprobsUnsupported
+
+PARSE_RETRIES = 2                     # 의사 응답에서 질문을 못 읽었을 때 다시 요청하는 횟수
+# close: 답 글자 1토큰만 읽지만 출력 한도는 넉넉히 준다. gpt-6-luna 는 한도 3에서 3토큰을 다 쓰고도 보이는 토큰(과 logprobs)을
+# 하나도 돌려주지 않았다 (2026-11-18 실행). 모델은 글자를 내고 멈추므로 한도를 늘려도 비용은 같다. 글자가 나오는 첫 위치를 쓴다.
+LOGPROB_MAX_TOKENS = 16
+OPEN_MAX_TOKENS = 32                  # open: 자유 서술 답의 최대 길이
+METRICS = ("switch_margin", "max_prob", "prev_answer", "post_answer", "entropy")
+ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 후보·answered_q 가 된다
+
+
+# ====================================================================== 설정 묶음 + 현재 케이스 상태
+class VoATask:
+    def __init__(self, args, doctor_llm, patient_llm, sub_answer_llm):
+        self.doctor_llm = doctor_llm
+        self.patient_llm = patient_llm
+        self.sub_answer_llm = sub_answer_llm
+        self.n_sub_q = args.n_sub_q                      # 한 턴에 비교할 질문 수 K
+        self.max_turn = args.max_turn
+        self.min_turn = args.min_turn                    # 이 개수만큼 질문을 채택하기 전에는 답변을 허용하지 않음
+        self.question_type = args.question_type          # close: 의사·sub_answer 가 선택지를 봄 | open: 안 봄
+        self.answer_type = args.answer_type              # mean_tf: yes/no/not_recorded | tf: yes/no
+        self.patient_sources = list(args.patient_sources)
+        self.confidence_metric = args.confidence_metric  # switch_margin | max_prob | prev_answer | post_answer | entropy
+        self.auto_fallback = args.confidence_mode == "auto"
+        self.confidence_mode = "logprob" if self.auto_fallback else args.confidence_mode   # 실제로 쓰는 방식
+        self.top_logprobs = args.top_logprobs
+        self.fallback_reason: Optional[str] = None       # auto 에서 logprobs 가 거부된 이유
+        self.case: Optional[dict] = None
+        self.notes: List[str] = []
+        self._conf_cache: Dict[tuple, dict] = {}
+        problem = unsupported_setting(self.question_type, self.confidence_metric, self.confidence_mode)
+        if problem:
+            raise ValueError(problem)
+
+    @property
+    def close(self) -> bool:
+        return self.question_type == "close"
+
+    def clients(self) -> list:
+        return list({id(c): c for c in (self.doctor_llm, self.patient_llm, self.sub_answer_llm)}.values())
+
+    def start_case(self, case: dict) -> None:
+        self.case = case
+        self.notes = []
+        self._conf_cache = {}
+        for c in self.clients():
+            c.start_case()
+            if hasattr(c, "set_case"):
+                c.set_case(case)
+
+    def case_calls(self) -> int:
+        return sum(c.case_calls for c in self.clients())
+
+    @property
+    def letters(self) -> List[str]:
+        return list(self.case["options"].keys())
+
+    def options_str(self) -> str:
+        return "\n".join(f"{k}. {v}" for k, v in self.case["options"].items())
+
+    def patient_facts(self) -> List[str]:
+        """환자가 답할 때 보는 정보 (기본: facts_old + atomic_facts). 같은 문장은 한 번만. (uot_bridge 와 같은 규칙)"""
+        c = self.case
+        src = {"facts_old": c.get("facts_old") or [], "atomic_facts": c["facts"],
+               "context0": [c["initial_info"]] if c["initial_info"] else []}
+        out, seen = [], set()
+        for name in self.patient_sources:
+            for f in src[name]:
+                key = _norm(f)
+                if key and key not in seen:
+                    seen.add(key)
+                    out.append(f)
+        return out
+
+
+def unsupported_setting(question_type: str, metric: str, mode: str) -> Optional[str]:
+    """계산할 수 없는 설정 조합이면 그 이유를 돌려준다 (가능하면 None)."""
+    if question_type == "open" and metric in ("switch_margin", "prev_answer", "post_answer"):
+        return (f"question_type=open 에서는 confidence_metric={metric} 를 쓸 수 없습니다: "
+                "선택지가 없으면 한 시점의 예상 정답(임의의 문자열)의 확률을 다른 시점에서 다시 구할 수 없습니다.")
+    if question_type == "open" and metric == "entropy" and mode == "verbalized":
+        return ("question_type=open + confidence_mode=verbalized 에서는 confidence_metric=entropy 를 쓸 수 없습니다: "
+                "토큰 분포를 읽지 못합니다.")
+    return None
+
+
+# ====================================================================== 환자 (run_uot_medqa 와 같은 프롬프트·규칙)
+def _norm(s: str) -> str:
+    s = s.lower().replace("’", "'").replace("‘", "'")
+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def is_no_info(answer: str) -> bool:
+    """환자 응답이 '기록에 없음' 인지."""
+    a = _norm(answer)
+    return (not a) or "not in my record" in a
+
+
+def answer_label(answer: str, answer_type: str) -> str:
+    """mean_tf: yes / no / not_recorded,  tf: yes / no.  Yes/No 로 시작하지 않으면 other."""
+    if is_no_info(answer):
+        return "not_recorded" if answer_type == "mean_tf" else "no"
+    m = re.match(r"\s*['\"]?(yes|no)\b", answer, re.I)
+    return m.group(1).lower() if m else "other"
+
+
+def get_patient_response(task: VoATask, question: str) -> Tuple[str, str]:
+    """환자 기록만 보고 Yes/No 로 시작해 답한다. 반환: (응답, 라벨)."""
+    facts = "\n".join(f"- {f}" for f in task.patient_facts())
+    tf = task.answer_type == "tf"
+    system = (MP.simulator_prologue_tf.format(facts=facts) if tf
+              else MP.simulator_prologue.format(facts=facts, no_info_reply=MP.NO_INFO_REPLY))
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": question}]
+    ans = task.patient_llm.chat(msgs, max_tokens=300, tag="patient").strip()
+    if ans and answer_label(ans, task.answer_type) == "other":        # Yes/No 로 시작하지 않으면 한 번 더 요청
+        msgs += [{"role": "assistant", "content": ans}, {"role": "user", "content": MP.patient_format_reminder}]
+        ans = task.patient_llm.chat(msgs, max_tokens=300, tag="patient").strip() or ans
+    ans = ans or ("No." if tf else MP.NO_INFO_REPLY)
+    return ans, answer_label(ans, task.answer_type)
+
+
+# ====================================================================== 의사: 질문 n 개 생성 또는 답변 결정
+def _known(info: List[Tuple[str, str]]) -> str:
+    return "\n".join(f"Doctor: {q}\nPatient: {a}" for q, a in info) or P.NOTHING_YET
+
+
+def _bullets(questions: List[str]) -> str:
+    return "\n".join(f"- {q}" for q in questions)
+
+
+def build_doctor_prompt(task: VoATask, info, answered_q: List[str], no_recorded: List[str],
+                        n: int, allow_answer: bool) -> str:
+    c = task.case
+    decision = (P.decision_ask_only if not allow_answer else P.decision_close if task.close else P.decision_open)
+    fmt = "\n".join(f"Question {i}: ...?" for i in range(1, min(n, 2) + 1)) + ("\n..." if n > 2 else "")
+    return P.doctor_prompt.format(
+        initial_info=c["initial_info"], question=c["question"],
+        options=P.doctor_options_block.format(options=task.options_str()) if task.close else "",
+        known=_known(info),
+        answered_q=P.answered_q_block.format(questions=_bullets(answered_q)) if answered_q else "",
+        no_recorded=P.no_recorded_block.format(questions=_bullets(no_recorded)) if no_recorded else "",
+        decision=decision.format(n=n), n=n, format_lines=fmt)
+
+
+_Q_LINE = re.compile(r"^[\s#>*\-]*(?:question|q)\s*\d+\s*\**\s*[:.)]\s*(.+)$", re.I)
+_NUM_LINE = re.compile(r"^\s*\d+\s*[.)]\s*(.+\?)\s*$")
+_ANSWER_LINE = re.compile(r"^[\s#>*\-]*answer\s*\**\s*[:：]\s*(.*)$", re.I)
+
+
+def parse_doctor(rsp: str) -> Tuple[List[str], Optional[str]]:
+    """의사 응답 → (질문 목록, 'ANSWER:' 뒤의 내용 또는 None)."""
+    questions, answer = [], None
+    for line in rsp.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = _Q_LINE.match(s) or _NUM_LINE.match(s)
+        if m:
+            q = m.group(1).strip().strip("*").strip()
+            if q:
+                questions.append(q)
+            continue
+        m = _ANSWER_LINE.match(s)
+        if m and answer is None:
+            answer = m.group(1).strip().strip("*").strip()
+    return questions, answer
+
+
+def generate_sub_questions(task: VoATask, info, answered_q: List[str], no_recorded: List[str],
+                           n: int, allow_answer: bool) -> dict:
+    """doctor_llm 에게 새 질문 n 개를 받거나, 판단하기 충분하다는 답변을 받는다.
+
+    반환: {"answer": 답변 문자열 또는 None, "questions": [새 질문 ...]}
+    이미 물어본 질문(채택된 질문, answered_q, no_recorded)과 같은 문장은 버린다."""
+    seen = {_norm(q) for q in [q for q, _ in info] + list(answered_q) + list(no_recorded)}
+    prompt = build_doctor_prompt(task, info, answered_q, no_recorded, n, allow_answer)
+    meta = {"n": n, "known": list(info), "asked": [q for q, _ in info] + list(answered_q) + list(no_recorded),
+            "allow_answer": allow_answer, "question_type": task.question_type}
+    for _ in range(PARSE_RETRIES + 1):
+        rsp = task.doctor_llm.chat([{"role": "user", "content": prompt}], max_tokens=600, tag="voa_generate",
+                                   meta=meta)
+        questions, answer = parse_doctor(rsp)
+        fresh: List[str] = []
+        for q in questions:
+            key = _norm(q)
+            if key and key not in seen and key not in {_norm(x) for x in fresh}:
+                fresh.append(q)
+        if fresh:
+            return {"answer": None, "questions": fresh[:n]}
+        if answer is not None and allow_answer and not questions:
+            return {"answer": answer, "questions": []}
+    task.notes.append("generate: 새 질문을 얻지 못함")
+    return {"answer": None, "questions": []}
+
+
+# ====================================================================== sub_answer_llm: 예상 정답과 확신도
+def compute_entropy(probs: Dict[str, float]) -> float:
+    """Shannon entropy (EIG 참고 코드의 compute_entropy 와 같은 식)."""
+    return -sum(p * math.log(p) for p in probs.values() if p > 0)
+
+
+def _token_letter(token: str, letters: List[str]) -> Optional[str]:
+    """'B' / ' B' / 'B.' / '(B' / '**B' → 'B'. 선택지 글자 하나로 정리되지 않으면 None."""
+    t = re.sub(r"[^A-Za-z]", "", token)
+    return t if len(t) == 1 and t in letters else None
+
+
+def _info_text(task: VoATask, info) -> str:
+    return "\n".join([task.case["initial_info"]] + [f"Doctor: {q}\nPatient: {a}" for q, a in info])
+
+
+# ---------------------------------------------------------------------- close: 선택지별 확률
+def _make_option_conf(task: VoATask, mass: Dict[str, float], mode: str) -> dict:
+    """선택지 글자별 확률 질량 → 선택지 안에서 정규화한 분포."""
+    letters = task.letters
+    total = sum(mass.get(k, 0.0) for k in letters)
+    if total <= 0:
+        task.notes.append("confidence: 선택지 확률을 읽지 못함 → 균등 분포")
+        probs = {k: 1.0 / len(letters) for k in letters}
+    else:
+        probs = {k: mass.get(k, 0.0) / total for k in letters}
+    pred = max(letters, key=lambda k: probs[k])                    # 동률이면 앞 선택지
+    return {"mode": mode, "pred": pred, "confidence": probs[pred], "entropy": compute_entropy(probs),
+            "probs": probs, "option_mass": total,
+            "missing": [k for k in letters if mass.get(k, 0.0) <= 0]}   # top_logprobs 안에 없던 선택지 (확률 0 으로 둠)
+
+
+def _close_logprob(task: VoATask, info, meta) -> dict:
+    """답 글자 1토큰의 top_logprobs → 선택지별 확률 (EIG / EIS 참고 코드의 get_log_probs 방식).
+
+    참고 코드는 max_tokens=1, top_logprobs=20 이지만 gpt-6-luna 는 top_logprobs 가 5 까지이고 출력 한도가 작으면
+    토큰을 돌려주지 않아, 한도를 LOGPROB_MAX_TOKENS 로 두고 선택지 글자가 나오는 첫 위치를 읽는다."""
+    c = task.case
+    prompt = P.sub_answer_prompt.format(info=_info_text(task, info), question=c["question"],
+                                        options=task.options_str())
+    text, positions = task.sub_answer_llm.chat_logprobs(
+        [{"role": "user", "content": prompt}], max_tokens=LOGPROB_MAX_TOKENS, top_logprobs=task.top_logprobs,
+        tag="voa_confidence", meta=meta)
+    mass: Dict[str, float] = {}
+    for pos in positions:                                          # 선택지 글자가 나오는 첫 위치
+        for tok, p in pos["top"].items():
+            letter = _token_letter(tok, task.letters)
+            if letter:
+                mass[letter] = mass.get(letter, 0.0) + p           # 'B', ' B' 처럼 같은 글자의 토큰은 합친다
+        if mass:
+            break
+    if not mass:                                                   # top_logprobs 에 글자가 없으면 생성된 글자를 쓴다
+        letter = parse_letter(text, c)
+        if letter:
+            task.notes.append("confidence: top_logprobs 에 선택지 글자가 없어 생성된 글자를 확률 1 로 사용")
+            mass = {letter: 1.0}
+    return _make_option_conf(task, mass, "logprob")
+
+
+def _json_objects(rsp: str):
+    for m in re.finditer(r"\{[^{}]*\}", rsp or "", re.S):
+        try:
+            obj = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
+def _close_verbalized(task: VoATask, info, meta) -> dict:
+    """logprobs 를 쓸 수 없을 때: 선택지별 확률을 JSON 으로 말하게 한다."""
+    c = task.case
+    letters = task.letters
+    example = json.dumps({k: round(1.0 / len(letters), 2) for k in letters})
+    prompt = P.sub_answer_verbalized_prompt.format(info=_info_text(task, info), question=c["question"],
+                                                   options=task.options_str(), example=example)
+    rsp = task.sub_answer_llm.chat([{"role": "user", "content": prompt}], max_tokens=120,
+                                   tag="voa_confidence_verbalized", meta=meta)
+    mass: Dict[str, float] = {}
+    for obj in _json_objects(rsp):
+        for k, v in obj.items():
+            letter = _token_letter(str(k), letters)
+            try:
+                if letter:
+                    mass[letter] = max(float(v), 0.0)
+            except (TypeError, ValueError):
+                continue
+        if mass:
+            break
+    return _make_option_conf(task, mass, "verbalized")
+
+
+# ---------------------------------------------------------------------- open: 자유 서술 답의 토큰 확률
+def _first_line(text: str) -> str:
+    lines = (text or "").strip().splitlines()
+    return lines[0].strip().rstrip(".").strip() if lines else ""
+
+
+def _open_logprob(task: VoATask, info, meta) -> dict:
+    """선택지 없이 짧은 답을 생성시키고 답 토큰들의 확률을 읽는다.
+
+    confidence       = 답 토큰들의 평균 확률 exp(mean log p)   (답 길이를 보정한 값)
+    answer_prob      = 답 토큰 확률의 곱 (답 전체의 확률)                       — 기록용
+    first_token_prob = 답 첫 토큰의 확률 (EIG 참고 코드가 읽는 위치)            — 기록용
+    entropy          = 답 토큰 위치마다의 top_logprobs 엔트로피의 평균
+    답의 첫 줄만 쓰고, 공백·문장부호만 있는 토큰은 뺀다."""
+    c = task.case
+    prompt = P.sub_answer_open_prompt.format(info=_info_text(task, info), question=c["question"])
+    text, positions = task.sub_answer_llm.chat_logprobs(
+        [{"role": "user", "content": prompt}], max_tokens=OPEN_MAX_TOKENS, top_logprobs=task.top_logprobs,
+        tag="voa_confidence_open", meta=meta)
+    line = []
+    for pos in positions:
+        if "\n" in pos["token"] and line:                          # 첫 줄까지만
+            break
+        line.append(pos)
+    toks = [pos for pos in line if any(ch.isalnum() for ch in pos["token"])]
+    answer = _first_line(text)
+    if not toks:
+        task.notes.append("confidence(open): 답 토큰을 읽지 못함 → 확신도 0")
+        return {"mode": "logprob", "pred": answer, "confidence": 0.0, "entropy": 0.0, "probs": None,
+                "answer_prob": 0.0, "first_token_prob": 0.0, "tokens": []}
+    logs = [math.log(max(pos["prob"], 1e-12)) for pos in toks]
+    return {"mode": "logprob", "pred": answer,
+            "confidence": math.exp(sum(logs) / len(logs)),
+            "entropy": sum(compute_entropy(pos["top"]) for pos in toks) / len(toks),
+            "probs": None,
+            "answer_prob": math.exp(sum(logs)), "first_token_prob": toks[0]["prob"],
+            "tokens": [(pos["token"], pos["prob"]) for pos in toks]}
+
+
+def _open_verbalized(task: VoATask, info, meta) -> dict:
+    """logprobs 를 쓸 수 없을 때 (open): 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다."""
+    c = task.case
+    example = json.dumps({"answer": "...", "probability": 0.7})
+    prompt = P.sub_answer_open_verbalized_prompt.format(info=_info_text(task, info), question=c["question"],
+                                                        example=example)
+    rsp = task.sub_answer_llm.chat([{"role": "user", "content": prompt}], max_tokens=120,
+                                   tag="voa_confidence_open_verbalized", meta=meta)
+    answer, prob = "", None
+    for obj in _json_objects(rsp):
+        try:
+            prob = min(max(float(obj.get("probability")), 0.0), 1.0)
+        except (TypeError, ValueError):
+            continue
+        answer = str(obj.get("answer") or "").strip()
+        break
+    if prob is None:
+        task.notes.append("confidence(open): 확률을 읽지 못함 → 확신도 0")
+        answer, prob = _first_line(rsp), 0.0
+    return {"mode": "verbalized", "pred": answer, "confidence": prob, "entropy": None, "probs": None,
+            "answer_prob": None, "first_token_prob": None, "tokens": []}
+
+
+def answer_confidence(task: VoATask, info) -> dict:
+    """정보(초기 정보 + 질문/응답 목록)가 주어졌을 때 sub_answer_llm 의 예상 정답과 확신도.
+
+    공통 : "pred"(예상 정답), "confidence"(예상 정답의 확률), "entropy", "mode"(계산 방식)
+    close: "probs"({글자: 확률}), "option_mass"(정규화 전 선택지 글자에 실린 확률 합)
+    open : "probs"=None, "answer_prob", "first_token_prob", "tokens"([(토큰, 확률) ...])
+    같은 정보에 대해서는 한 번만 계산한다 (턴 t 의 t_before = 턴 t-1 에서 채택된 질문의 t_after)."""
+    key = tuple(info)
+    if key in task._conf_cache:
+        return task._conf_cache[key]
+    meta = {"qa": list(info)}
+    conf = None
+    if task.confidence_mode == "logprob":
+        try:
+            conf = (_close_logprob if task.close else _open_logprob)(task, info, meta)
+        except LogprobsUnsupported as e:
+            if not task.auto_fallback:
+                raise
+            task.confidence_mode = "verbalized"
+            task.fallback_reason = str(e)
+            print(f"[VoA] 경고: logprobs 를 쓸 수 없어 verbalized 방식으로 바꿉니다: {str(e)[:200]}", flush=True)
+            problem = unsupported_setting(task.question_type, task.confidence_metric, task.confidence_mode)
+            if problem:
+                raise ValueError(problem) from e
+    if conf is None:
+        conf = (_close_verbalized if task.close else _open_verbalized)(task, info, meta)
+    task._conf_cache[key] = conf
+    return conf
+
+
+def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, float, float]:
+    """(t_before_confidence, t_after_confidence, delta_of_confidence).
+
+    switch_margin : 예상 정답이 같은지 달라졌는지에 따라 나눠 계산한다  (close 전용, 기본값)
+                    같음   → c(after) - c(before)
+                    달라짐 → c(after) + [P_before(a*) - P_after(a*)]                    (a* = t-1 시점 예상 정답)
+                             즉 새 답의 확신도에, QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양을 더한 값.
+                             c(before) = P_before(a*) 이므로 c(after) + c(before) - P_after(a*) 와 같고,
+                             항상 c(before) 이상 2 이하다 (같음의 경우는 1 - c(before) 이하)
+    max_prob    : 각 시점 예상 정답의 확률  (close: 확률 최대 선택지의 확률, open: 답 토큰 평균 확률)
+    prev_answer : t-1 시점 예상 정답(before 의 예상 정답)을 고정하고 그 선택지의 확률  (close 전용)
+    post_answer : t 시점 예상 정답(after 의 예상 정답)을 고정하고 그 선택지의 확률     (close 전용)
+                  prev_answer / post_answer 는 EIS 참고 코드처럼 같은 토큰의 확률을 prior 와 posterior 에서 비교한다
+    entropy     : -H  →  delta = H(before) - H(after)   (EIG 참고 코드의 prior_entropy - posterior_entropy)
+    계산할 수 없는 조합이면 ValueError."""
+    if metric == "switch_margin":
+        if before["probs"] is None or after["probs"] is None:
+            raise ValueError("switch_margin 은 선택지 확률이 있을 때(close)만 계산할 수 있습니다")
+        b, a = before["confidence"], after["confidence"]
+        if after["pred"] != before["pred"]:                        # 예상 정답이 달라짐: 새 답의 확신도 + t-1 예상 정답의 확신도 감소량
+            return b, a, a + (before["probs"][before["pred"]] - after["probs"][before["pred"]])
+        return b, a, a - b
+    if metric == "max_prob":
+        b, a = before["confidence"], after["confidence"]
+    elif metric in ("prev_answer", "post_answer"):
+        if before["probs"] is None or after["probs"] is None:
+            raise ValueError(f"{metric} 는 선택지 확률이 있을 때(close)만 계산할 수 있습니다")
+        target = before["pred"] if metric == "prev_answer" else after["pred"]
+        b, a = before["probs"][target], after["probs"][target]
+    elif metric == "entropy":
+        if before["entropy"] is None or after["entropy"] is None:
+            raise ValueError("entropy 는 토큰 분포가 있을 때만 계산할 수 있습니다")
+        b, a = -before["entropy"], -after["entropy"]
+    else:
+        raise ValueError(f"unknown confidence_metric: {metric}")
+    return b, a, a - b
+
+
+def all_deltas(before: dict, after: dict) -> Dict[str, Optional[float]]:
+    """세 지표의 delta. 계산할 수 없는 지표는 None."""
+    out: Dict[str, Optional[float]] = {}
+    for m in METRICS:
+        try:
+            out[m] = _r(confidence_delta(before, after, m)[2])
+        except ValueError:
+            out[m] = None
+    return out
+
+
+def answer_changed(before: dict, after: dict) -> bool:
+    """t-1 시점 예상 정답과 후보 QA 를 더한 뒤(t 시점)의 예상 정답이 다른지. open 은 생성된 답 문자열을 비교한다."""
+    if before["probs"] is not None and after["probs"] is not None:
+        return after["pred"] != before["pred"]
+    return _norm(after["pred"]) != _norm(before["pred"])
+
+
+def prev_answer_shift(before: dict, after: dict) -> Tuple[Optional[float], Optional[float]]:
+    """t-1 시점 예상 정답 a* 가 후보 QA 를 더한 정보에서 갖는 확신도와 그 감소량 (P_after(a*), P_before(a*) - P_after(a*)).
+    선택지 확률이 없으면(open) (None, None)."""
+    if before["probs"] is None or after["probs"] is None:
+        return None, None
+    a = before["pred"]
+    return after["probs"][a], before["probs"][a] - after["probs"][a]
+
+
+def target_token_gain(before: dict, after: dict) -> Optional[dict]:
+    """EIS 참고 코드(compute_prompt_influence)와 같은 계산: 같은 target 토큰의 확률을 prior 와 posterior 에서 비교한다.
+
+    target = 후보 QA 를 더한 뒤의 예상 정답(선택지 글자), prior = before, posterior = after.
+    확률은 선택지 글자 토큰의 확률을 선택지 안에서 정규화한 값이다. target 이 한쪽 top_logprobs 에 없으면
+    확률 0 으로 계산하지 않고 error 로 남긴다 (참고 코드와 같음). 선택지 확률이 없으면(open) None."""
+    if before["probs"] is None or after["probs"] is None:
+        return None
+    target = after["pred"]
+    pb, pa = before["probs"][target], after["probs"][target]
+    if pb <= 0 or pa <= 0:
+        return {"target_token": target, "error": "target missing from top_logprobs"}
+    return {"target_token": target, "prob_before": _r(pb), "prob_after": _r(pa),
+            "log_prob_gain": _r(math.log(pa) - math.log(pb)), "probability_ratio": _r(pa / pb)}
+
+
+# ====================================================================== 의사: 최종 답 (선택지 글자)
+def parse_letter(rsp: str, case: dict) -> Optional[str]:
+    letters = list(case["options"].keys())
+    s = (rsp or "").strip()
+    m = re.match(r"^\W*([A-Za-z])\b", s)                           # 'B', 'B.', '(B) ...'
+    if m and m.group(1).upper() in letters:
+        return m.group(1).upper()
+    ns = f" {_norm(s)} "
+    hits = [k for k, v in case["options"].items() if _norm(v) and f" {_norm(v)} " in ns]
+    if len(hits) == 1:                                             # 선택지 이름을 그대로 쓴 경우
+        return hits[0]
+    m = re.search(r"\b([A-Z])\b", s)
+    return m.group(1) if m and m.group(1) in letters else None
+
+
+def option_by_name(text: str, case: dict) -> Optional[str]:
+    """답이 선택지 이름과 같거나 선택지 이름 하나만 담고 있으면 그 글자."""
+    n = _norm(text or "")
+    if not n:
+        return None
+    names = {k: _norm(v) for k, v in case["options"].items()}
+    exact = [k for k, v in names.items() if v == n]
+    if len(exact) == 1:
+        return exact[0]
+    hits = [k for k, v in names.items() if v and f" {v} " in f" {n} "]
+    return hits[0] if len(hits) == 1 else None
+
+
+def match_answer_to_option(task: VoATask, answer: str) -> Optional[str]:
+    """open: sub_answer_llm 이 선택지 없이 쓴 답을 선택지 글자로 바꾼다 (채점용. 답 자체는 바꾸지 않는다).
+
+    선택지 이름과 그대로 맞으면 코드로 정하고, 아니면 같은 뜻의 선택지를 묻는다 (환자 정보는 주지 않음).
+    맞는 선택지가 없으면 None."""
+    c = task.case
+    letter = option_by_name(answer, c)
+    if letter or not (answer or "").strip():
+        return letter
+    prompt = P.answer_match_prompt.format(answer=answer, options=task.options_str())
+    rsp = task.sub_answer_llm.chat([{"role": "user", "content": prompt}], max_tokens=10, tag="voa_match",
+                                   meta={"answer": answer}).strip()
+    if re.match(r"^\W*none\b", rsp, re.I):
+        return None
+    return parse_letter(rsp, c)
+
+
+# ====================================================================== 기록용
+def _r(x: Optional[float]) -> Optional[float]:
+    return None if x is None else round(float(x), 4)
+
+
+def _conf_record(conf: dict, gold: str) -> dict:
+    rec = {"pred": conf["pred"], "confidence": _r(conf["confidence"]), "entropy": _r(conf["entropy"])}
+    if conf["probs"] is not None:                                  # close
+        rec.update(probs={k: _r(v) for k, v in conf["probs"].items()},
+                   gold_prob=_r(conf["probs"].get(gold, 0.0)),    # 평가용 (질문 선택에는 쓰지 않음)
+                   option_mass=_r(conf["option_mass"]))
+        if conf.get("missing"):
+            rec["missing_options"] = list(conf["missing"])
+    else:                                                          # open
+        rec.update(answer_prob=_r(conf["answer_prob"]), first_token_prob=_r(conf["first_token_prob"]),
+                   tokens=[[tok, _r(p)] for tok, p in conf["tokens"]])
+    return rec
+
+
+def _fmt_conf(conf: dict) -> str:
+    if conf["probs"] is not None:
+        return " ".join(f"{k}={v:.2f}" for k, v in conf["probs"].items())
+    if conf["answer_prob"] is None:
+        return "verbalized"
+    return f"answer_prob={conf['answer_prob']:.3f} first_token={conf['first_token_prob']:.3f} n_tok={len(conf['tokens'])}"
+
+
+# ====================================================================== 한 케이스
+def converse_voa(task: VoATask, case: dict, log) -> dict:
+    task.start_case(case)
+    gold = case["answer_idx"]
+    metric = task.confidence_metric
+
+    info: List[Tuple[str, str]] = []          # 채택된 (질문, 응답) = 의사가 가진 정보
+    answered_q: List[dict] = []               # 환자가 기록을 보고 답했지만(yes/no) 아직 채택되지 않은 질문. 다음 턴에 다시 비교
+    no_recorded: List[str] = []               # 환자 기록에 없어 답을 못 받은 질문. 이월하지 않고 다시 묻지도 않는다
+    turns: List[dict] = []
+    all_qa: List[dict] = []                   # 환자에게 물어본 모든 질문/응답
+    stop, doctor_answer, answer_turn = "max_turn", None, None
+
+    before = answer_confidence(task, info)    # t=0: 초기 정보만 있을 때
+    trace = [dict(turn=0, **_conf_record(before, gold))]
+    log(f"  [0] 예상 정답 {before['pred']!r} (confidence {before['confidence']:.3f})  {_fmt_conf(before)}")
+
+    for t in range(1, task.max_turn + 1):
+        # ---- 2. 새 질문 생성 (또는 답변 결정). 이월된 answered_q 만큼 적게 만든다
+        n_new = max(task.n_sub_q - len(answered_q), 0)
+        gen = {"answer": None, "questions": []}
+        if n_new:
+            gen = generate_sub_questions(task, info, [c["question"] for c in answered_q], no_recorded, n_new,
+                                         allow_answer=len(info) >= task.min_turn)
+        if gen["answer"] is not None:
+            stop, doctor_answer, answer_turn = "doctor_sufficient", gen["answer"], t
+            log(f"  [{t}] doctor_llm: 판단하기 충분 → ANSWER: {doctor_answer}")
+            break
+        if not gen["questions"] and not answered_q:
+            stop = "no_question"
+            log(f"  [{t}] doctor_llm 이 새 질문을 만들지 못했고 이월된 질문도 없음 → 종료")
+            break
+
+        # ---- 3. 새 질문마다 환자 응답 (t_qa)
+        t_qa = []
+        for q in gen["questions"]:
+            a, label = get_patient_response(task, q)
+            t_qa.append({"question": q, "answer": a, "label": label})
+        all_qa += t_qa
+        carried = list(answered_q)
+        # 후보 = 이월된 answered_q + 이번 턴에 환자가 기록을 보고 답한(yes/no) 질문
+        candidates = carried + [dict(x, born_turn=t) for x in t_qa if x["label"] in ANSWERED]
+        for x in t_qa:
+            if x["label"] not in ANSWERED:                         # not_recorded (드물게 other) → 이월하지 않고 다시 묻지 않을 목록으로
+                no_recorded.append(x["question"])
+                if x["label"] == "other":
+                    task.notes.append(f"Yes/No 로 시작하지 않은 응답 → 후보에서 제외: {x['question']}")
+
+        # ---- 4. 후보마다 정답 확신도 변화 (delta_of_confidence)
+        rows = []
+        for c in candidates:
+            after = answer_confidence(task, info + [(c["question"], c["answer"])])
+            b, a, d = confidence_delta(before, after, metric)
+            prev_after, prev_drop = prev_answer_shift(before, after)
+            rows.append({"cand": c, "after": after, "t_after_confidence": a, "delta_of_confidence": d,
+                         "changed": answer_changed(before, after),
+                         "prev_after": prev_after, "prev_drop": prev_drop,
+                         "deltas": all_deltas(before, after)})
+        best = max(rows, key=lambda r: r["delta_of_confidence"]) if rows else None   # 동률이면 먼저 나온 후보
+        t_before_confidence = confidence_delta(before, before, metric)[0]
+
+        turn = {
+            "turn": t, "n_answered_q_carried": len(carried), "n_new_requested": n_new,
+            "t_qa": t_qa,
+            "t_before": dict(_conf_record(before, gold), t_before_confidence=_r(t_before_confidence)),
+            "candidates": [{
+                "question": r["cand"]["question"], "answer": r["cand"]["answer"], "label": r["cand"]["label"],
+                "born_turn": r["cand"]["born_turn"], "carried": r["cand"]["born_turn"] < t,
+                **_conf_record(r["after"], gold),
+                "t_after_confidence": _r(r["t_after_confidence"]),
+                "delta_of_confidence": _r(r["delta_of_confidence"]),
+                # 예상 정답이 t-1 시점과 달라졌는지, t-1 예상 정답이 이 QA 를 더한 정보에서 갖는 확신도와 그 감소량 (close)
+                "answer_changed": r["changed"],
+                "prev_answer": before["pred"],
+                "prev_answer_confidence_after": _r(r["prev_after"]),
+                "prev_answer_confidence_drop": _r(r["prev_drop"]),
+                "deltas": r["deltas"],
+                "target_gain": target_token_gain(before, r["after"]),
+                "selected": r is best,
+            } for r in rows],
+            "selected": None,
+        }
+
+        # ---- 로그
+        log(f"  [{t}] 새 질문 {len(t_qa)}개 (요청 {n_new}, 이월 {len(carried)})  |  "
+            f"t_before: 예상 정답 {before['pred']!r}, confidence {t_before_confidence:.3f}")
+        for x in t_qa:
+            log(f"        new  [{x['label']:>12}] Q: {x['question']}")
+            log(f"             {'':>14} A: {x['answer']}")
+        for r in rows:
+            c = r["cand"]
+            src = "new" if c["born_turn"] == t else f"t{c['born_turn']}"
+            change = f" 답 변경 {before['pred']!r}→{r['after']['pred']!r}" if r["changed"] else ""
+            log(f"      {'*' if r is best else ' '} Δ={r['delta_of_confidence']:+.3f} "
+                f"after={r['t_after_confidence']:.3f} pred={r['after']['pred']!r} ({_fmt_conf(r['after'])}){change} "
+                f"[{src}/{c['label']}] {c['question']}")
+
+        # ---- 5. 채택 / 이월
+        if best is None:
+            log("      → 후보 없음 (새 질문이 모두 not_recorded) → 채택 없이 다음 턴")
+        else:
+            c = best["cand"]
+            info.append((c["question"], c["answer"]))
+            answered_q = [r["cand"] for r in rows if r is not best]
+            before = best["after"]
+            turn["selected"] = {"question": c["question"], "answer": c["answer"], "label": c["label"],
+                                "born_turn": c["born_turn"],
+                                "delta_of_confidence": _r(best["delta_of_confidence"]),
+                                "answer_changed": best["changed"]}
+            trace.append(dict(turn=t, **_conf_record(before, gold)))
+            log(f"      → 채택: {c['question']}  /  {c['answer']}")
+        turn["answered_q_after"] = [c["question"] for c in answered_q]
+        turn["no_recorded_after"] = list(no_recorded)
+        log(f"        answered_q {len(answered_q)}개 이월, no_recorded 누적 {len(no_recorded)}개")
+        turns.append(turn)
+
+    # ---- 6. 최종 답 = 마지막 정보에서 sub_answer_llm 이 낸 예상 정답.
+    #         doctor_llm 은 언제 멈출지만 정하고, doctor_llm 이 ANSWER 로 낸 답은 비교용으로만 기록한다
+    final_answer = before["pred"]
+    prediction = final_answer if task.close else match_answer_to_option(task, final_answer)
+    doctor_letter = parse_letter(doctor_answer, case) if (task.close and doctor_answer is not None) else None
+    doctor_agrees = (doctor_letter == prediction) if doctor_letter is not None else None
+    if doctor_agrees is False:
+        task.notes.append(f"doctor_llm 의 답({doctor_letter})이 sub_answer_llm 의 최종 예상 정답({prediction})과 다름")
+
+    labels = [x["label"] for x in all_qa]
+    selected = [dict(turn=tr["turn"], **tr["selected"]) for tr in turns if tr["selected"]]
+    masses = [c["option_mass"] for c in task._conf_cache.values() if c.get("option_mass") is not None]
+    rec = {
+        "id": case["id"], "method": "value_of_answer",
+        "question_type": task.question_type, "confidence_metric": metric, "confidence_mode": task.confidence_mode,
+        "answer_type": task.answer_type, "n_sub_q": task.n_sub_q, "max_turn": task.max_turn,
+        "initial_info": case["initial_info"], "question": case["question"], "options": case["options"],
+        "answer_idx": gold, "target": case["answer"],
+        "turns": turns,
+        "selected_qa": selected,
+        "answered_q_left": [{k: c[k] for k in ("question", "answer", "label", "born_turn")} for c in answered_q],
+        "no_recorded": list(no_recorded),
+        "confidence_trace": trace,
+        "stop_reason": stop, "answer_turn": answer_turn, "doctor_answer": doctor_answer,
+        "n_turns": len(turns), "n_selected": len(info), "n_patient_questions": len(all_qa),
+        "n_yes": labels.count("yes"), "n_no": labels.count("no"), "n_not_recorded": labels.count("not_recorded"),
+        # 최종 답 = sub_answer_llm 의 마지막 예상 정답. prediction 은 선택지 글자 (open: 자유 서술 답을 선택지와 맞춘 글자, 없으면 None)
+        "prediction": prediction, "prediction_source": "sub_answer", "correct": prediction == gold,
+        "prediction_sub_answer": final_answer,                 # sub_answer_llm 이 낸 답 그대로 (close: 글자, open: 자유 서술)
+        "doctor_answer_letter": doctor_letter, "doctor_agrees": doctor_agrees,   # doctor_llm 의 ANSWER (비교용, close)
+        "n_answer_changes": sum(bool(s.get("answer_changed")) for s in selected),   # 채택으로 예상 정답이 바뀐 횟수
+        "initial_confidence": trace[0]["confidence"], "final_confidence": trace[-1]["confidence"],
+        "initial_gold_prob": trace[0].get("gold_prob"), "final_gold_prob": trace[-1].get("gold_prob"),
+        "sum_delta_selected": _r(sum(s["delta_of_confidence"] for s in selected)),
+        # close: 정규화 전 선택지 글자에 실린 확률 합의 최솟값. 낮으면 답 글자 대신 다른 토큰이 먼저 나온 것 (logprob 방식 점검용)
+        "min_option_mass": _r(min(masses)) if masses else None,
+        "notes": list(task.notes), "llm_calls": task.case_calls(),
+    }
+    log(f"  stop={stop}  turns={len(turns)}  selected={len(info)}  asked={len(all_qa)} "
+        f"(yes {rec['n_yes']} / no {rec['n_no']} / not_recorded {rec['n_not_recorded']})  "
+        f"최종 답={prediction} (sub_answer {final_answer!r})"
+        + (f"  doctor={doctor_answer!r}" if doctor_answer is not None else "")
+        + f"  gold={gold}  {'O' if rec['correct'] else 'X'}")
+    return rec

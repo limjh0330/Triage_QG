@@ -1,0 +1,258 @@
+# sample_test — MedQA 대화형 샘플로 UoT 돌려 보기
+
+`Triage-QG/dataset/clean/medqa_dev_convo_sample8.jsonl` (8건, 4지선다 진단 문제)에 UoT 를 적용한다.
+원본 `UoT-main/src/uot/` 는 수정하지 않고 import 해서 쓴다 (`UoTNode`, `select`, `expand`, `handle_self_repo`, `handle_free_answer`, `renew_node_to_root`).
+
+## 실행
+
+```bash
+cd Triage-QG/sample_test
+pip install -r requirements.txt
+# .env 를 열어 OPENAI_API_KEY= 뒤에 키를 넣는다
+
+python check_reward_example.py                 # LLM 없이 reward 계산만 확인
+python run_uot_medqa.py --mock                 # API 없이 전체 경로 점검
+python run_uot_medqa.py --limit 1              # 실제 호출 1건
+python run_uot_medqa.py                        # 8건, 원본 흐름
+python run_uot_medqa.py --flow medqa           # 8건, 끝까지 UoT + 선택지 글자로 답
+python run_voa_medqa.py                        # 8건, Value_of_answer (아래 "Value_of_answer" 절)
+```
+
+기본 모델은 `gpt-6-luna`, `reasoning.effort = none` (Chat Completions 의 `reasoning_effort`).
+`--model`, `--reasoning_effort` 또는 `.env` 의 `UOT_MODEL`, `UOT_REASONING_EFFORT` 로 바꾼다.
+모델이 `temperature` 같은 파라미터를 거부하면 자동으로 빼고 재시도한다.
+
+## 폴더 위치와 데이터
+
+```
+Triage-QG/
+ ├─ sample_test/     ← 이 폴더
+ ├─ UoT-main/src/    ← 원본 uot 패키지 (uot_bridge.py 가 여기서 import)
+ └─ dataset/         ← 데이터 (--data 의 기준 폴더)
+```
+
+- `--data` 기본값은 `clean/medqa_dev_convo_sample8.jsonl` 이고, 상대 경로는 `Triage-QG/dataset` 기준으로 찾는다. 절대 경로도 된다.
+  예: `python run_uot_medqa.py --data medqa_dev_convo.jsonl --limit 20`
+- 폴더를 다른 곳에 두었다면 환경변수(`.env` 에 넣어도 됨)로 지정한다: `UOT_SRC`(원본 `UoT-main/src` 경로), `UOT_DATA_ROOT`(데이터 폴더).
+
+## 공통 설정
+
+- **의사**: `context[0]` + `question` 만 알고 시작한다 (`--no_question_in_initial` 이면 `context[0]` 만).
+- **후보 집합 Ω**: `--candidate_mode options`(기본, 선택지 4개) 또는 `open`(초기 정보를 보고 LLM 이 `--open_set_size` 개 제안, 초반에 후보가 `--size_to_renew` 미만이면 다시 제안).
+  시작할 때 초기 정보로 후보를 YES/NO 분류해 시작 Ω 를 정한다 (원본 `handle_self_repo`).
+- **환자**: `facts_old` + `atomic_facts` 만 보고 (`--patient_sources`) 항상 `Yes` 또는 `No` 로 시작해 답한다. 응답 구분은 `--answer_type`.
+
+  | 질문 내용이 기록에… | `mean_tf` (기본) | `tf` |
+  |---|---|---|
+  | 있음 | `Yes, <기록 내용>` → `yes` | `Yes, <기록 내용>` → `yes` |
+  | 반대로 적혀 있음 | `No, <기록 내용>` → `no` | `No, <기록 내용>` → `no` |
+  | 아예 없음 | `No, that is not in my record.` → `not_recorded`, Ω 유지 | `No.` → `no`, Ω 축소에 사용 |
+
+- **응답 반영**: (질문, 응답)으로 현재 Ω 를 다시 YES/NO 분류해 줄인다 (원본 `handle_free_answer`).
+
+## 대화 흐름 (`--flow`)
+
+### `original` (기본) — 원본 `method.py` 의 `get_guesser_response()` 와 같은 순서
+
+```
+converse()
+ └─ 후보가 1개 남으면            → 질문하지 않고 그 후보를 정답으로 결정하고 끝낸다
+get_guesser_response()
+ ├─ 후보가 2개 남으면            → 두 후보를 가르는 질문 1개를 만들어 묻는다              (tiebreak)
+ ├─ ques_id < 0.6 * max_turn     → 원본 select(task, node)                                (uot)
+ │                                   expand(): L 층까지 트리 생성 (노드당 질문 K개)
+ │                                   candidates = node.find_children_sep()
+ │                                   max(candidates, key=n.reward)
+ └─ 그 외 (또는 select 가 None)  → LLM 이 남은 후보를 보고 진단을 직접 묻는 질문을 만든다  (guess)
+```
+
+- `max_turn` 기본 5 → 1~2턴만 UoT.
+- **후보 1개 → 정답으로 결정**: 응답으로 Ω 가 1개가 되면(시작할 때 1개인 경우 포함) 턴을 쓰지 않고 그 후보를 최종 답으로 정하고 대화를 끝낸다. 정답이면 성공, 아니면 실패이고 추가 추측은 없다 (`decided_by: single_candidate`, `final_answer`).
+  원본은 `Are you experiencing 'X'?` 로 한 턴을 써서 묻고, 틀리면 후보 목록 없이 다른 진단을 계속 묻는다.
+  정답 비교는 선택지 이름이면 코드로 하고, 선택지에 없는 이름(open 모드)이면 `target_check_prompt` 로 확인한다.
+- **guess**: Ω 가 2개 이상 남은 채 UoT 구간이 끝나면 LLM 이 남은 후보를 보고 진단을 직접 묻는다. 환자 기록이 아니라 정답 진단과 비교해 맞는지만 확인한다 (`target_check_prompt`). 맞으면 `You guessed it. I have X.` 로 끝나고 성공(`decided_by: guess`), `max_turn` 까지 못 맞히면 실패.
+- **tiebreak** 는 원본에 없는 단계다. 원본은 후보가 2개면 진단을 하나씩 직접 묻지만, 여기서는 환자 기록으로 답할 수 있는 질문을 하나 더 묻고 그 응답으로 후보가 1개로 줄면 그 후보가 정답이 된다.
+  응답이 `not_recorded` 라 후보가 안 줄면 다음 턴에 다른 질문을 만든다. 마지막 턴에는 후보가 안 줄면 답을 못 내고 끝나므로 원본대로 직접 묻는다. `--no_tiebreak` 로 끈다.
+- 지표(원본 `eval.py` 와 같음): `success_rate`, `mean_turn_in_success`, `mean_turn` + `single_candidate_rate`(후보 1개로 결정한 비율), `single_candidate_accuracy`(그중 정답 비율), `first_guess_accuracy`(첫 진단 질문이 정답인 비율), `mean_guesses`.
+
+### `medqa` — 끝까지 UoT 로 질문하고 선택지 글자로 한 번 답한다
+
+- 매 턴 원본 `select()` 로 질문을 고르고, 후보가 2개면 tiebreak 질문을 묻는다. Ω 가 1개가 되거나 `max_turn` 에 닿으면 멈춘다.
+- 최종 답: `options` 는 Ω 가 1개면 그 선택지(`uot_single`), 아니면 남은 Ω 안에서 LLM 이 글자로 선택(`llm_within_omega`). `open` 은 대화만 보고 전체 선택지에서 선택.
+- 지표: `accuracy`, `accuracy_dialogue_only`(대화만 보고 전체 선택지에서 고른 답), `mean_questions`, `omega_single_rate`.
+
+두 흐름 공통 지표: `mean_uot_questions`, `mean_tiebreak_questions`, `mean_yes`, `mean_no`, `mean_not_recorded`, `gold_in_omega_final_rate`.
+
+## reward 계산
+
+`src/uot/uot.py` 의 `UoTNode` 를 그대로 쓴다. sample_test 는 reward 를 직접 계산하지 않고 값을 읽어 기록만 한다.
+
+| 값 | UoTNode 에서 가져오는 곳 | 로그 / `turns[].candidates` |
+|---|---|---|
+| IG 기반 보상 R_u | `idiv_reward` (`count_M_U` → `reward_function`) | `IG=` / `ig_reward` |
+| accumulated reward R_a | `accumulated_reward(node, level, accum)` | `Ra(leaf)=최소~최대` / `leaves[].accumulated_reward` |
+| expected reward R_e | `reward` (`set_config` → `expected_reward` → `avg_expected`) | `Re=` / `expected_reward`, `expected_reward_yes`, `expected_reward_no` |
+| 질문 선택 | 원본 `select(task, node)` | `*` / `selected` |
+
+노드 설정에는 손대지 않는다. 현재 노드는 생성자 기본값(`n_extend_layers=-1`, `accumulation=True`, `'avg'`)이고 하위 노드 설정은 `UoTNode.reward` 가 스스로 전파한다 (원본으로 MedDG 를 돌릴 때와 같은 상태).
+`paper_reward.py` 는 논문 식 그대로의 계산으로, `check_reward_example.py` 에서 원본 값과 비교할 때만 쓴다.
+
+## 결과 파일 (`results/uot_<flow>_<Ω>_<answer_type>_<model>_<시각>/`)
+
+- `run.log` : 화면 출력과 동일 (턴별 질문 종류, 후보 질문의 reward, 응답, Ω 변화)
+- `dialogues.jsonl` : 케이스별 기록 (`turns[]` 에 `type`(uot/tiebreak/guess), `question`, `answer`, `answer_label`, `omega_before/after`, `candidates`)
+- `summary.json` : 지표, LLM 호출·토큰 수, 인자
+- `uot_debug.log` : 원본 코드가 찍는 노드 생성 로그, 오류 traceback
+
+## 원본 실행과 다르게 한 부분
+
+- **LLM 입출력 층**: 원본 `chat_utils.py` 의 4개 함수를 `uot_bridge.py` 의 같은 이름 함수로 교체했다. 원본은 gpt-3.5/4 전용이고 형식이 어긋나면 무한 재시도하며 `eval()` 을 쓴다.
+- **프롬프트**: `medqa_prompts.py` 의 프롬프트는 모두 원본(`src/uot/tasks/prompts/`)의 같은 역할 프롬프트를 이 데이터셋에 맞게 고친 것이다 (아래 표).
+- **질문 생성에 대화 내역 포함** (논문 Prompt_gen(h, Ω) 과 같음). 원본 코드는 후보 목록만 넣는다.
+- **응답 반영 위치**: 원본 `converse()` 는 자유 응답을 '선택된 후보 노드의 items' 에 대해 분류한다. 여기서는 현재 노드의 Ω 전체에 대해 분류한다.
+- **환자와 정답 확인의 분리**: 원본 환자는 병명을 알고 답한다. 여기서는 기록만 보는 환자와, 진단 질문의 정답 여부만 확인하는 호출을 나눴다.
+- **후보 2개일 때 tiebreak 질문** (위 설명).
+- 분류에서 언급되지 않은 후보는 유지하고, 응답 하나로 후보가 전부 제외되면 그 응답은 무시한다. `select()` 가 이미 물어본 질문을 고르면 쓰지 않는다.
+
+## 프롬프트 (`medqa_prompts.py`)
+
+| 프롬프트 | 원본 | 입력 → 출력 |
+|---|---|---|
+| `doctor_info` | `{repo}` (self-report) | context[0], question → 의사 초기 정보 블록 |
+| `guesser_prologue` | `guesser_prologue_FA` | 초기 정보 → 의사 대화 내역의 첫 메시지 |
+| `generate_prompt` (+`gen_context`) | `generate_prompt` | 후보 Ω, 아는 정보, 제외 질문 → 질문 K개와 각 질문의 YES/NO 후보 (tiebreak 은 K=1) |
+| `format_generated_prompt` | 같은 이름 (general.py) | 형식이 틀린 생성 응답 → 형식에 맞춘 응답 |
+| `classify_prompt` + `self_repo_prompt` | 같은 이름 | 후보 Ω, 초기 정보 → 시작 Ω (YES) |
+| `classify_prompt` + `free_answer_prompt` | 같은 이름 | 후보 Ω, (질문, 환자 응답) → 줄어든 Ω (YES) |
+| `init_open_set_prompt`, `renew_open_set_prompt` | 같은 이름 | 초기 정보 / 의사 대화 내역 + 남은 후보 → 진단 후보 N개 (open 모드) |
+| `simulator_prologue`, `simulator_prologue_tf` | `simulator_prologue` | 환자 기록, 질문 → `Yes, ...` / `No, ...` (/ `No, that is not in my record.`) |
+| `target_question` | 같은 이름 | 진단명 → `Are you experiencing 'X'?` (open 모드에서 결정한 진단의 정답 확인 문장) |
+| `targeting_prompt_set` | `targeting_prompt_set_FA` | 의사 대화 내역 + 남은 후보 → 진단을 직접 묻는 질문 |
+| `extract_q_prompt` | 같은 이름 (general.py) | 긴 응답 → 질문만 |
+| `target_check_prompt` | `simulator_prologue` 의 마지막 문장 | 정답 진단, 진단 질문 → `You guessed it. I have X.` / `No.` |
+| `final_choice_prompt` | `targeting_prompt_set_FA` 기반 | 의사 대화 내역, 문제, 선택지 → 선택지 글자 (`--flow medqa`) |
+
+## 파일
+
+| 파일 | 내용 |
+|---|---|
+| `run_uot_medqa.py` | 실행기 (인자, 케이스 루프, 요약) — 원본 `run.py` 에 해당 |
+| `method.py` | 대화 흐름 (`get_guesser_response`, `get_examiner_response`, `converse`, `converse_medqa`) — 원본 `method.py` 에 해당 |
+| `uot_bridge.py` | 원본 `uot.uot` import, LLM 함수 4개, 파서, reward 기록, tiebreak 질문, 응답 반영 |
+| `llm_client.py` | `.env` 로더, OpenAI 호출기 (`chat`, top_logprobs 를 읽는 `chat_logprobs`) |
+| `medqa_data.py`, `medqa_prompts.py` | 데이터 정규화, 프롬프트 |
+| `paper_reward.py`, `check_reward_example.py` | 논문 식 reward, 원본 값과의 비교 예시 |
+| `mock_llm.py` | 오프라인 점검용 가짜 LLM (UoT, Value_of_answer 공용) |
+| `run_voa_medqa.py` | Value_of_answer 실행기 (인자, 케이스 루프, 요약) |
+| `voa_method.py` | Value_of_answer 흐름 (질문 생성, 환자 응답, 정답 확신도, 채택·이월, 최종 답) |
+| `voa_prompts.py` | Value_of_answer 의 doctor_llm / sub_answer_llm 프롬프트 |
+| `check_logprobs.py` | sub_answer_llm 모델이 logprobs 요청에 무엇을 돌려주는지 확인하는 진단 스크립트 |
+
+## Value_of_answer (`run_voa_medqa.py`)
+
+데이터, 환자, 모델 호출은 UoT 실행기와 같고 **다음 질문을 고르는 방식만** 다르다.
+UoT 는 응답을 받기 전에 "후보 집합이 어떻게 나뉠지"로 질문을 고른다. Value_of_answer 는 질문 K개에 대한 환자의 실제 응답을 먼저 받아 보고, 그 응답이 정답 확신도를 가장 크게 올린 질문을 채택한다. 원본 UoT 패키지는 쓰지 않는다.
+
+```bash
+python run_voa_medqa.py --mock                   # API 없이 전체 경로 점검
+python run_voa_medqa.py --limit 1                # 실제 호출 1건
+python run_voa_medqa.py                          # 8건, question_type=close
+python run_voa_medqa.py --question_type open     # doctor_llm, sub_answer_llm 에게 선택지를 보여 주지 않음
+```
+
+| 설정 | 기본값 | 인자 |
+|---|---|---|
+| max_turn | 10 | `--max_turn` |
+| n_sub_q (한 턴에 비교할 질문 수 K) | 3 | `--n_sub_q` (= `--n_question`) |
+| answer_type | mean_tf | `--answer_type mean_tf\|tf` |
+| doctor_llm | gpt-6-luna, temperature 0.5 | `--model`, `--doctor_temperature` |
+| patient_llm | gpt-6-luna, temperature 0.0 | `--patient_model`, `--patient_temperature` |
+| sub_answer_llm | gpt-6-luna, temperature 0.0 | `--sub_answer_model`, `--sub_answer_temperature` |
+| reasoning.effort | none (세 모델 공통) | `--reasoning_effort` |
+| question_type | close | `--question_type close\|open` |
+| 확신도 정의 / 계산 방식 | close: switch_margin, open: max_prob / auto | `--confidence_metric`, `--confidence_mode` |
+
+### question_type
+
+| | doctor_llm (질문 생성, 멈출 시점) | sub_answer_llm (정답 확신도) | 최종 답 |
+|---|---|---|---|
+| `close` (기본) | 선택지를 본다 | 선택지를 본다 → 선택지 글자의 확률 | sub_answer_llm 의 마지막 예상 정답(글자) |
+| `open` | 선택지를 보지 않는다 | 선택지를 보지 않는다 → 직접 쓴 답의 토큰 확률 | sub_answer_llm 의 마지막 예상 정답(자유 서술). 채점할 때만 선택지와 맞춘다 |
+
+### 한 케이스의 흐름 (`voa_method.converse_voa`)
+
+1. 시작 정보는 `context[0]` + `question` 이다 (`close` 이면 선택지 포함).
+2. 매 턴 doctor_llm 이 지금까지의 정보를 보고, 판단하기 충분하면 `ANSWER: ...` 로 답하고 끝낸다. 아니면 새 질문을 `n_sub_q - (이월된 answered_q 수)` 개 만든다.
+3. 새 질문마다 patient_llm 의 응답을 받는다 (`t_qa`). 환자 프롬프트와 라벨 규칙은 `run_uot_medqa.py` 와 같다.
+   - `yes` / `no` → 환자 기록에 정보가 있어 답한 질문. 후보가 된다.
+   - `not_recorded` → `no_recorded` 목록에 넣고, 다음 질문 생성 때 doctor_llm 에게 "기록에 없어 답을 못 받은 질문"으로 알려 다시 묻지 않게 한다. 후보가 되지 않고 이월되지도 않는다.
+4. 후보(이월된 answered_q + 이번 턴의 yes/no 질문)마다 sub_answer_llm 으로 정답 확신도를 구한다.
+   - `t_before_confidence` : 지금까지 채택된 정보만 있을 때의 확신도 (t-1 시점)
+   - `t_after_confidence` : 그 질문/응답 하나를 더했을 때의 확신도 (t 시점)
+   - `delta_of_confidence = t_after_confidence - t_before_confidence` 가 **최대인 질문을 채택**해 정보에 더한다. 동률이면 먼저 나온 후보(이월된 것 먼저).
+   - close 의 기본 지표 `switch_margin` 은 예상 정답이 t-1 시점과 달라진 후보에 대해 delta 를 다르게 계산한다 (아래 "정답 확신도").
+5. 채택되지 않은 후보는 `answered_q` 로 남아 다음 턴에 늘어난 정보를 기준으로 다시 비교된다. **`answered_q` 에는 환자 기록에 정보가 있어 답을 받은 질문(yes/no)만 들어간다.** doctor_llm 에게는 중복 질문을 막기 위해 질문 문장만 보여 주고 응답은 보여 주지 않는다.
+6. doctor_llm 이 `ANSWER: ...` 로 충분하다고 하거나 `max_turn` 에 닿으면 멈춘다. **최종 답은 마지막 정보에서 sub_answer_llm 이 낸 예상 정답이다.** doctor_llm 은 언제 멈출지만 정하고, doctor_llm 이 `ANSWER` 뒤에 쓴 답은 비교용으로만 기록한다 (`doctor_answer`, `doctor_agrees`). open 에서는 sub_answer_llm 의 자유 서술 답이 선택지 이름과 그대로 맞지 않을 때만 같은 뜻의 선택지를 묻는 호출(`answer_match_prompt`, 환자 정보 없음)로 글자를 정해 채점한다.
+
+한 턴에 새 질문이 모두 `not_recorded` 이고 이월된 질문도 없으면 채택 없이 그 턴을 쓴다. `--min_turn N` 을 주면 질문을 N개 채택하기 전에는 doctor_llm 의 조기 답변을 허용하지 않는다.
+`--answer_type tf` 에서는 환자가 기록에 없는 내용에도 `No.` 로 답해 구분할 수 없으므로 모든 질문이 후보가 된다. "기록에 정보가 있는 질문만 이월"은 `mean_tf` 에서만 성립한다.
+
+### 정답 확신도 (`voa_method.answer_confidence`)
+
+EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 를 읽는다. 프롬프트도 같은 구조다 (`patient information / question / answer:`).
+
+- prior (`t_before`) = sub_answer 프롬프트 + 지금까지의 정보 + question 에서의 다음 토큰 분포
+- posterior (`t_after`) = 같은 프롬프트에 후보 질문/응답 하나를 더했을 때의 다음 토큰 분포
+
+- **close** : 선택지를 보여 주고 글자로 답하게 한다. 답 글자 1토큰 위치의 `top_logprobs` 에서 선택지 글자에 해당하는 토큰의 확률을 모아 선택지 안에서 정규화한다 → `P(A~D | 정보)`. 예상 정답 = 확률이 가장 큰 선택지, confidence = 그 확률. `top_logprobs` 안에 없던 선택지는 확률 0 으로 두고 `missing_options` 에 적는다.
+- **open** : 선택지 없이 짧은 답(진단명 등)을 직접 쓰게 한다. 예상 정답 = 생성된 답. **confidence = 답 토큰들의 평균 확률 `exp(mean log p)`** (답 길이를 보정한 값). 답의 첫 줄만 쓰고 공백·문장부호만 있는 토큰은 뺀다. 답 전체 확률(`answer_prob`, 토큰 확률의 곱)과 첫 토큰 확률(`first_token_prob`)도 함께 기록한다.
+
+| `--confidence_metric` | close | open |
+|---|---|---|
+| `switch_margin` (close 기본) | 예상 정답이 같으면 `max_prob` 와 같음. 달라지면 `max P(·\|정보+qa) + [P(a*\|정보) - P(a*\|정보+qa)]` (`a*` = t-1 예상 정답) | 쓸 수 없음 |
+| `max_prob` (open 기본) | `max P(·\|정보+qa) - max P(·\|정보)` | 답 토큰 평균 확률의 차이 |
+| `prev_answer` | t-1 예상 정답 `a*` 를 고정: `P(a*\|정보+qa) - P(a*\|정보)` | 쓸 수 없음 (임의 문자열의 확률을 다시 구할 수 없음) |
+| `post_answer` | t 예상 정답 `â`(QA 를 더한 뒤의 예상 정답)를 고정: `P(â\|정보+qa) - P(â\|정보)` | 쓸 수 없음 |
+| `entropy` | 선택지 분포의 `H(before) - H(after)` (EIG 코드의 prior - posterior) | 답 토큰 위치별 `top_logprobs` 엔트로피 평균의 `before - after` |
+
+`switch_margin` 은 t-1 시점 예상 정답 `a*` 와 QA 를 더한 뒤의 예상 정답 `â` 가 같은지에 따라 나눠 계산한다.
+
+- 같을 때: `delta = c(정보+qa) - c(정보)` (기존 값 그대로)
+- 다를 때: `delta = c(정보+qa) + [P(a*|정보) - P(a*|정보+qa)]`. 새 답의 확신도에 "QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양"을 더한 값이다. 예: A=1.00 → B=1.00(A=0.00) 이면 `max_prob` 는 0 이지만 `switch_margin` 은 1.00 + 1.00 = 2.00, A=1.00 → B=0.61(A=0.39) 이면 -0.39 가 아니라 0.61 + 0.61 = 1.22.
+
+두 경우의 값 범위가 다르다. `c(정보) = P(a*|정보)` 이므로 다를 때의 delta 는 `c(정보)` 이상 2 이하이고, 같을 때의 delta 는 `1 - c(정보)` 이하다. 그래서 t-1 시점의 확신도가 0.5 를 넘으면 예상 정답을 바꾸는 후보가 유지하는 후보보다 항상 먼저 채택된다.
+
+후보마다 `answer_changed`, `prev_answer`(= `a*`), `prev_answer_confidence_after`(= `P(a*|정보+qa)`), `prev_answer_confidence_drop` 을 기록하고, 로그에는 `답 변경 'A'→'B'` 로 표시한다. open 은 임의 문자열 `a*` 의 확률을 다시 구할 수 없어 `max_prob` 를 쓰고 `answer_changed`(생성된 답 문자열 비교)만 기록한다.
+
+`max_prob` 는 두 시점의 예상 정답이 달라도 각자의 최대 확률을 비교한다. `prev_answer` / `post_answer` 는 EIS 참고 코드(`compute_prompt_influence`)처럼 **같은 토큰**의 확률을 prior 와 posterior 에서 비교한다.
+어떤 지표로 고르든 후보마다 계산할 수 있는 지표의 값을 모두 `deltas` 에 기록하고, close 에서는 EIS 코드와 같은 값(`target_token` = t 예상 정답, `prob_before`, `prob_after`, `log_prob_gain`, `probability_ratio`)을 `target_gain` 에 기록한다. target 이 한쪽 `top_logprobs` 에 없으면 0 으로 계산하지 않고 `error` 로 남긴다.
+
+gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
+
+- `top_logprobs` 는 5 까지다 (20 을 보내면 400). `--top_logprobs` 기본값은 5 이고, 상한을 넘으면 오류 문장에서 상한을 읽어 줄여서 다시 요청한다. 선택지가 4개인 close 에서는 5개로 충분하지만, 상위 20개가 필요하면 `--sub_answer_model` 로 20 을 받는 모델을 써야 한다.
+- 출력 토큰 한도를 3 으로 두었을 때 3토큰을 다 쓰고도 토큰 logprobs 가 오지 않았다. 지금은 한도를 16 으로 두고 선택지 글자가 나오는 첫 위치를 읽는다. 그래도 출력이 잘려 logprobs 가 비면 한도를 4배씩 늘려 다시 요청하고, 그 밖의 이유로 비면 같은 요청을 다시 보낸다 (합쳐서 3번). 끝내 받지 못하면 마지막 응답의 `finish_reason`, 내용, 사용 토큰 수를 `confidence_fallback_reason` 에 적는다.
+- 모델이 실제로 무엇을 돌려주는지는 `python check_logprobs.py` 로 볼 수 있다 (요청 5건: 출력 한도 1 / 3 / 16 / 없음, Responses API).
+
+`--confidence_mode auto`(기본)는 `logprob` 방식을 쓰고, 모델이 `logprobs` 를 거부하면 `verbalized` 로 바꾼 뒤 로그와 `summary.json` 의 `confidence_mode_used`, `confidence_fallback_reason` 에 남긴다. `verbalized` 는 close 에서는 선택지별 확률을, open 에서는 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다 (open + verbalized 는 `max_prob` 만 가능). `logprob` 으로 고정하면 거부될 때 케이스가 오류로 기록된다.
+모델이 `temperature` 를 거부해 빼고 호출한 경우에는 `summary.json` 의 `dropped_params` 에 역할별로 남는다.
+
+### 결과 파일 (`results/voa_<question_type>_<metric>_<answer_type>_<model>_<시각>/`)
+
+- `run.log` : 턴별 새 질문과 응답 라벨, 후보별 `Δ`·`after`·예상 정답·확률, 채택된 질문(`*`), 이월·no_recorded 개수
+- `dialogues.jsonl` : 케이스별 기록
+  - `turns[]` : `n_answered_q_carried`, `n_new_requested`, `t_qa`, `t_before`(예상 정답·`t_before_confidence`), `candidates[]`(`t_after_confidence`, `delta_of_confidence`, `answer_changed`, `prev_answer`, `prev_answer_confidence_after`, `prev_answer_confidence_drop`, `deltas`, `target_gain`, `pred`, `carried`, `born_turn`, `selected`), `selected`, `answered_q_after`, `no_recorded_after`
+  - 확신도 기록은 close 면 `probs`, `gold_prob`, `option_mass`, open 이면 `answer_prob`, `first_token_prob`, `tokens`(답 토큰과 확률)가 붙는다.
+  - `selected_qa`, `answered_q_left`, `no_recorded`, `confidence_trace`(채택할 때마다의 확신도), `stop_reason`(`doctor_sufficient` / `max_turn` / `no_question`), `prediction`(최종 답의 선택지 글자), `correct`, `prediction_sub_answer`(sub_answer_llm 이 낸 답 그대로), `doctor_answer`, `doctor_answer_letter`, `doctor_agrees`, `n_answer_changes`(채택한 질문으로 예상 정답이 바뀐 횟수)
+  - `gold_prob`(정답 선택지의 확률)은 close 전용이고 평가용으로만 기록한다. 질문 선택에는 쓰지 않는다.
+- `summary.json` : `accuracy`(최종 답 = sub_answer_llm 의 마지막 예상 정답), `doctor_agreement`(doctor_llm 이 `ANSWER` 로 낸 글자가 최종 답과 같았던 비율, close), `mean_answer_changes`, `mean_turns`, `mean_selected_questions`, `mean_patient_questions`, `mean_yes/no/not_recorded`, 처음/마지막 confidence 평균, `mean_delta_of_confidence_selected`, `stop_reasons`, `top_logprobs_used`, `logprob_min_tokens`(토큰 logprobs 를 받으려고 늘린 출력 한도, 0 = 늘리지 않음), LLM 호출·토큰 수. gold_prob 평균과 `min_option_mass` 는 close 전용이다.
+
+### 프롬프트 (`voa_prompts.py`)
+
+| 프롬프트 | 입력 → 출력 |
+|---|---|
+| `doctor_prompt` | 초기 정보, question, (close: 선택지), 채택된 질문/응답, answered_q 질문, no_recorded 질문 → `ANSWER: ...` 또는 `Question i: ...?` n줄 |
+| `sub_answer_prompt` (close) | 초기 정보 + 질문/응답, question, 선택지 → 답 글자 1토큰 (top_logprobs 를 읽음) |
+| `sub_answer_open_prompt` (open) | 초기 정보 + 질문/응답, question → 짧은 답 (답 토큰의 logprobs 를 읽음) |
+| `sub_answer_verbalized_prompt`, `sub_answer_open_verbalized_prompt` | 같은 입력 → 선택지별 확률 JSON / 답과 확률 JSON (logprobs 를 못 쓸 때) |
+| `answer_match_prompt` (open 채점용) | sub_answer_llm 의 자유 서술 답, 선택지 → 같은 뜻의 선택지 글자 또는 `NONE` |
+| 환자 | `medqa_prompts.simulator_prologue` / `simulator_prologue_tf` 를 그대로 사용 |

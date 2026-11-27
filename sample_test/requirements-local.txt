@@ -1,0 +1,7 @@
+# 로컬 모델(--model llama-3.1-8b / qwen2.5-7b / phi-3-small) 실행용. requirements.txt 에 더해 설치한다.
+#   pip install -r requirements.txt -r requirements-local.txt
+# torch 는 GPU 환경에 맞는 빌드를 먼저 설치해 두는 것이 안전하다 (https://pytorch.org/get-started/locally/).
+torch>=2.3
+transformers>=4.41      # 점검한 버전은 5.24.1. C-IP 공식 코드는 4.48.3
+accelerate>=0.33        # --device auto (여러 GPU 에 나눠 올림)
+tiktoken                # Phi-3-small 의 토크나이저가 사용 (모델 카드: tiktoken==0.6.0, triton==2.3.0)

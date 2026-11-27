@@ -23,8 +23,11 @@
 정답 확신도 (answer_confidence) — EIG / EIS 참고 코드의 get_log_probs 처럼 sub_answer_llm 의 logprobs 를 읽는다
   prior     = sub_answer 프롬프트 + 지금까지의 정보 + question          → 다음 토큰 분포 (t_before)
   posterior = sub_answer 프롬프트 + 지금까지의 정보 + 후보 QA + question → 다음 토큰 분포 (t_after)
-  close : sub_answer_llm 이 선택지를 보고 답 글자 1토큰을 낸다. 그 위치의 top_logprobs 로 선택지별 확률
+  close : sub_answer_llm 이 선택지를 보고 답 글자 1토큰을 낸다. 그 위치의 분포에서 선택지별 확률
           P(A~D | 정보)를 만든다. 예상 정답 = 확률이 가장 큰 선택지, confidence = 그 확률
+            logit   (로컬 모델)  : C-IP 와 같은 방식. assistant 턴을 {"answer": " 로 시작시키고 다음 토큰의
+                                   전체 어휘 logit 에서 선택지 글자 토큰만 골라 softmax
+            logprob (API 모델)   : 응답의 top_logprobs 에 보이는 선택지 글자 토큰의 확률을 모아 정규화
   open  : sub_answer_llm 이 선택지 없이 짧은 답(진단명 등)을 쓴다. 예상 정답 = 생성된 답,
           confidence = 답 토큰들의 평균 확률 exp(mean log p)  (답 길이를 보정한 값)
 """
@@ -61,8 +64,16 @@ class VoATask:
         self.answer_type = args.answer_type              # mean_tf: yes/no/not_recorded | tf: yes/no
         self.patient_sources = list(args.patient_sources)
         self.confidence_metric = args.confidence_metric  # switch_margin | max_prob | prev_answer | post_answer | entropy
-        self.auto_fallback = args.confidence_mode == "auto"
-        self.confidence_mode = "logprob" if self.auto_fallback else args.confidence_mode   # 실제로 쓰는 방식
+        # 확률을 읽는 방식. auto: 로컬 모델(전체 logit 을 읽을 수 있음) + close 이면 C-IP 방식 logit,
+        # 그 외에는 logprob 을 쓰고 모델이 거부하면 verbalized 로 넘어간다
+        local = hasattr(sub_answer_llm, "class_token_probs")
+        mode = args.confidence_mode
+        if mode == "auto":
+            mode = "logit" if (local and self.question_type == "close") else "logprob"
+        if mode == "logit" and not local:
+            raise ValueError("confidence_mode=logit 은 전체 logit 을 읽을 수 있는 로컬 모델(sub_answer_llm)에서만 쓸 수 있습니다")
+        self.auto_fallback = args.confidence_mode == "auto" and mode == "logprob"
+        self.confidence_mode = mode                      # 실제로 쓰는 방식
         self.top_logprobs = args.top_logprobs
         self.fallback_reason: Optional[str] = None       # auto 에서 logprobs 가 거부된 이유
         self.case: Optional[dict] = None
@@ -118,6 +129,9 @@ def unsupported_setting(question_type: str, metric: str, mode: str) -> Optional[
     if question_type == "open" and metric in ("switch_margin", "prev_answer", "post_answer"):
         return (f"question_type=open 에서는 confidence_metric={metric} 를 쓸 수 없습니다: "
                 "선택지가 없으면 한 시점의 예상 정답(임의의 문자열)의 확률을 다른 시점에서 다시 구할 수 없습니다.")
+    if question_type == "open" and mode == "logit":
+        return ("question_type=open 에서는 confidence_mode=logit 을 쓸 수 없습니다: "
+                "C-IP 방식은 선택지 글자 토큰의 logit 을 읽으므로 선택지가 필요합니다 (open 은 logprob 을 쓰세요).")
     if question_type == "open" and metric == "entropy" and mode == "verbalized":
         return ("question_type=open + confidence_mode=verbalized 에서는 confidence_metric=entropy 를 쓸 수 없습니다: "
                 "토큰 분포를 읽지 못합니다.")
@@ -293,6 +307,40 @@ def _close_logprob(task: VoATask, info, meta) -> dict:
     return _make_option_conf(task, mass, "logprob")
 
 
+def cip_predictor_messages(task: VoATask, info) -> List[Dict[str, str]]:
+    """C-IP 공식 코드의 format_predictor_messages 와 같은 system + user 메시지 (assistant prefill 은 호출 쪽에서 붙인다)."""
+    c = task.case
+    letters = task.letters
+    if info:
+        history = P.cip_history_head + "".join(P.cip_history_item.format(q=q, a=a) for q, a in info)
+    else:
+        history = P.cip_history_empty
+    slash = "/".join(letters)
+    options = "\n".join(P.cip_option_line.format(letter=k, text=v) for k, v in c["options"].items())
+    return [
+        {"role": "system", "content": P.cip_predictor_system_prompt.format(first=letters[0], last=letters[-1],
+                                                                           letters=slash)},
+        {"role": "user", "content": P.cip_predictor_prompt.format(init_info=c["initial_info"], history_lst=history,
+                                                                  question=c["question"], options=options,
+                                                                  letters=slash)},
+    ]
+
+
+def _close_logit(task: VoATask, info, meta) -> dict:
+    """C-IP 와 같은 확률 계산 (로컬 모델): P(y | 정보) = exp(z_y) / Σ_{y'} exp(z_{y'}).
+
+    z 는 assistant 턴을 '{"answer": "' 로 시작시켰을 때 다음 토큰의 logit 이고, 합은 선택지 글자 토큰에 대해서만 낸다.
+    전체 어휘 logit 을 읽으므로 top-K 밖이라 안 보이는 선택지가 없다. 함께 기록하는 값
+      option_mass  : 전체 어휘 확률 중 선택지 글자 토큰이 차지하는 합 (낮으면 모델이 글자 대신 다른 토큰을 내려는 것)
+      class_logits : 선택지별 원래 logit
+      class_ranks  : 전체 어휘에서 선택지 글자 토큰의 순위 (top-5 / top-20 접근을 사후에 흉내 낼 때 사용)"""
+    out = task.sub_answer_llm.class_token_probs(cip_predictor_messages(task, info), P.CIP_ANSWER_PREFILL,
+                                                task.letters, tag="voa_confidence_logit", meta=meta)
+    conf = _make_option_conf(task, out["probs"], "logit")
+    conf.update(option_mass=out["mass"], missing=[], class_logits=out["logits"], class_ranks=out["ranks"])
+    return conf
+
+
 def _json_objects(rsp: str):
     for m in re.finditer(r"\{[^{}]*\}", rsp or "", re.S):
         try:
@@ -400,7 +448,9 @@ def answer_confidence(task: VoATask, info) -> dict:
         return task._conf_cache[key]
     meta = {"qa": list(info)}
     conf = None
-    if task.confidence_mode == "logprob":
+    if task.confidence_mode == "logit":
+        conf = _close_logit(task, info, meta)
+    elif task.confidence_mode == "logprob":
         try:
             conf = (_close_logprob if task.close else _open_logprob)(task, info, meta)
         except LogprobsUnsupported as e:
@@ -557,6 +607,9 @@ def _conf_record(conf: dict, gold: str) -> dict:
                    option_mass=_r(conf["option_mass"]))
         if conf.get("missing"):
             rec["missing_options"] = list(conf["missing"])
+        if conf.get("class_logits") is not None:                   # logit 방식 (로컬 모델)
+            rec["class_logits"] = {k: _r(v) for k, v in conf["class_logits"].items()}
+            rec["class_ranks"] = dict(conf["class_ranks"])
     else:                                                          # open
         rec.update(answer_prob=_r(conf["answer_prob"]), first_token_prob=_r(conf["first_token_prob"]),
                    tokens=[[tok, _r(p)] for tok, p in conf["tokens"]])

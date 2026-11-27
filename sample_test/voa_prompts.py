@@ -8,6 +8,10 @@ question_type
   close : doctor_llm 과 sub_answer_llm 이 선택지(A~D)를 본다
   open  : doctor_llm 과 sub_answer_llm 모두 초기 정보 + question 만 본다
 최종 답은 두 경우 모두 마지막 정보에서 sub_answer_llm 이 낸 예상 정답이다 (open 은 채점할 때만 선택지와 맞춘다).
+
+sub_answer_llm 프롬프트는 확률을 읽는 방식에 따라 둘이다
+  2번 (API 모델, logprob / verbalized) : sub_answer_prompt 등
+  4번 (로컬 모델, logit = C-IP 방식)    : cip_predictor_* + assistant prefill
 """
 
 NOTHING_YET = "(nothing yet)"
@@ -114,3 +118,42 @@ answer_match_prompt = '''A doctor answered a clinical question with the followin
 Which of the options below means the same as this answer?
 {options}
 Reply with the single letter of that option only. If none of the options means the same, reply NONE.'''
+
+
+# ====================================================================== 4. sub_answer_llm: C-IP 방식 (로컬 모델, --confidence_mode logit)
+# C-IP(Conformal Information Pursuit, NeurIPS 2025) 공식 코드 src/mediq/prompts.py 의 PREDICTOR_SYSTEM_PROMPT /
+# PREDICTOR_PROMPT 와 src/mediq/utils.py 의 format_predictor_messages 를 옮긴 것이다 (https://github.com/ryanchankh/Conformal-IP).
+# 메시지 = system + user + assistant("{"answer": "") 이고, assistant 턴을 닫지 않은 채 다음 토큰의 logit 에서
+# 선택지 글자 토큰만 골라 softmax 한다 (hf_client.HFChatClient.class_token_probs).
+# 원문과 다른 점
+#   * 선택지 글자 부분(A to D, A/B/C/D, 선택지 줄)을 자리표시자로 바꿨다. 선택지가 A~D 이면 원문과 같은 문자열이 된다
+#   * 공식 코드는 system 프롬프트를 .format 없이 써서 형식 예시의 중괄호가 두 겹({{...}})으로 들어간다. 여기서는 한 겹
+#   * 공식 코드의 대화 기록은 "Patient's Fact: <응답>" 한 줄씩이다 (환자가 3인칭 사실 문장으로 답함). VoA 의 환자는
+#     Yes/No 로 답하므로 질문을 함께 적는다 (공식 코드에 주석으로 남아 있는 형식)
+CIP_ANSWER_PREFILL = '{"answer": "'
+
+cip_predictor_system_prompt = '''You are a medical doctor answering real-world medical entrance exam questions. Based on your understanding of basic and clinical science, medical knowledge, and mechanisms underlying health, disease, patient care, and modes of therapy, answer the following multiple choice question. Select one correct answer from {first} to {last}. Base your answer on the current and standard practices referenced in medical guidelines. Repond in the following format:
+
+{{"answer": "{letters}", "explanation": "YOUR EXPLANATION HERE"}}
+'''
+
+cip_predictor_prompt = '''Answer the multiple choice based on the context.
+
+Initial Info: {init_info}
+
+Conversation Log between doctor and patient:
+{history_lst}
+
+Question: {question}
+Options:
+{options}
+
+Please select the most appropriate answer ({letters}).
+
+Medical conditions are complex, so you should seek to understand their situations across many features. First, consider which medical specialty is this patient’s case; then, consider a list of necessary features a doctor would need to make the right medical judgment. Think step by step, reason about the patient information, the inquiry, and the options.
+'''
+
+cip_history_empty = "You have not gathered any information yet."
+cip_history_head = "Here is the information you have gathered.\n"
+cip_history_item = "Doctor's Question: {q}\nPatient's Answer: {a}\n"
+cip_option_line = "    {letter} - {text}"

@@ -5,6 +5,7 @@
     python run_voa_medqa.py                      # gpt-6-luna (reasoning.effort=none), question_type=close
     python run_voa_medqa.py --question_type open # doctor_llm, sub_answer_llm 에게 선택지를 보여 주지 않음
     python run_voa_medqa.py --mock               # API 없이 코드 경로만 점검
+    python run_voa_medqa.py --model llama-3.1-8b # 로컬 모델 (doctor / patient / sub_answer 가 한 모델을 공유, C-IP 방식 확률)
 
 데이터·환자·모델 호출은 run_uot_medqa.py 와 같고, 다음 질문을 고르는 방식만 다르다 (voa_method.py).
 
@@ -54,7 +55,9 @@ def parse_args():
     g.add_argument("--env_file", default=str(HERE / ".env"))
 
     g = ap.add_argument_group("model")
-    g.add_argument("--model", default=None, help="doctor_llm 모델. 기본 UOT_MODEL 또는 gpt-6-luna")
+    g.add_argument("--model", default=None,
+                   help="doctor_llm 모델. 기본 UOT_MODEL 또는 gpt-6-luna. 로컬 모델은 별칭(llama-3.1-8b, qwen2.5-7b, "
+                        "phi-3-small), Hugging Face id(org/name) 또는 모델 폴더")
     g.add_argument("--patient_model", default=None, help="patient_llm 모델. 기본은 --model 과 같음")
     g.add_argument("--sub_answer_model", default=None, help="sub_answer_llm 모델. 기본은 --model 과 같음")
     g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
@@ -62,6 +65,15 @@ def parse_args():
     g.add_argument("--patient_temperature", type=float, default=0.0)
     g.add_argument("--sub_answer_temperature", type=float, default=0.0)
     g.add_argument("--max_calls_per_case", type=int, default=400, help="모델(역할)별 케이스당 호출 상한")
+    g.add_argument("--backend", choices=["auto", "api", "hf"], default="auto",
+                   help="auto: 모델 이름이 별칭·org/name·폴더이면 로컬(hf), 아니면 API / api, hf: 세 역할 모두 그 방식")
+    g.add_argument("--device", default=None,
+                   help="로컬 모델: cuda, cuda:0, mps, cpu, 또는 auto(여러 GPU 에 나눠 올림). 기본은 cuda > mps > cpu")
+    g.add_argument("--dtype", default=None, help="로컬 모델: bfloat16, float16, float32. 기본은 cuda 에서 bfloat16")
+    g.add_argument("--trust_remote_code", action="store_true",
+                   help="로컬 모델: 모델 저장소의 코드를 실행해 불러옴 (Phi-3-small 에 필요)")
+    g.add_argument("--attn_implementation", default=None, help="로컬 모델: 예) flash_attention_2, eager")
+    g.add_argument("--seed", type=int, default=0, help="로컬 모델의 표본 추출 seed")
     g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (API 키 불필요)")
     g.add_argument("--mock_no_logprobs", action="store_true", help="--mock 에서 logprobs 미지원 상황을 흉내 냄")
 
@@ -85,9 +97,11 @@ def parse_args():
                         "prev_answer: t-1 예상 정답을 고정한 확률 / post_answer: t 예상 정답을 고정한 확률 "
                         "(둘 다 close 전용, EIS 코드처럼 같은 토큰을 비교) / "
                         "entropy: 엔트로피 감소 (EIG 식. close: 선택지 분포, open: 답 토큰 위치별 평균)")
-    g.add_argument("--confidence_mode", choices=["auto", "logprob", "verbalized"], default="auto",
-                   help="logprob: sub_answer_llm 답 토큰의 logprobs / verbalized: 확률을 JSON 으로 말하게 함 / "
-                        "auto: logprob 을 쓰고 모델이 거부하면 verbalized 로 전환")
+    g.add_argument("--confidence_mode", choices=["auto", "logit", "logprob", "verbalized"], default="auto",
+                   help="logit: C-IP 방식. assistant 턴을 {\"answer\": \" 로 시작시키고 선택지 글자 토큰의 logit 만 softmax "
+                        "(로컬 모델, close 전용) / logprob: sub_answer_llm 답 토큰의 logprobs / "
+                        "verbalized: 확률을 JSON 으로 말하게 함 / "
+                        "auto: 로컬 모델 + close 이면 logit, 그 외에는 logprob 을 쓰고 모델이 거부하면 verbalized 로 전환")
     g.add_argument("--top_logprobs", type=int, default=5,
                    help="위치마다 읽을 상위 토큰 수. gpt-6-luna 는 5 까지 (모델 상한을 넘으면 상한으로 줄여 다시 요청)")
 
@@ -146,8 +160,11 @@ def main():
     patient_model = args.patient_model or os.getenv("UOT_PATIENT_MODEL") or model
     sub_answer_model = args.sub_answer_model or os.getenv("VOA_SUB_ANSWER_MODEL") or model
 
+    import hf_client
+    is_local = lambda m: args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(m))
+    model_tag = hf_client.short_name(model) if is_local(model) else model      # 폴더 이름에 '/' 가 들어가지 않게
     exp = args.exp_name or (f"voa_{args.data}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
-                            f"{'mock' if args.mock else model}")
+                            f"{'mock' if args.mock else model_tag}")
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
@@ -161,25 +178,51 @@ def main():
         from mock_llm import MockLLM
         doctor = patient = sub_answer = MockLLM(no_logprobs=args.mock_no_logprobs)
     else:
-        mk = lambda m, temp: llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=temp,
-                                                  max_calls_per_case=args.max_calls_per_case)
-        doctor = mk(model, args.doctor_temperature)           # 역할마다 temperature 가 달라 따로 만든다
+        def mk(m, temp):                                      # 역할마다 temperature 가 달라 따로 만든다
+            if is_local(m):                                   # 로컬 모델: 같은 모델 id 면 한 벌만 올려 역할끼리 공유 (C-IP 와 같음)
+                shared = hf_client.get_shared_model(m, args.device, args.dtype, args.trust_remote_code,
+                                                    args.attn_implementation)
+                return hf_client.HFChatClient(shared, temperature=temp, max_calls_per_case=args.max_calls_per_case)
+            return llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=temp,
+                                        max_calls_per_case=args.max_calls_per_case)
+        doctor = mk(model, args.doctor_temperature)
         patient = mk(patient_model, args.patient_temperature)
         sub_answer = mk(sub_answer_model, args.sub_answer_temperature)
-        log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
-            f"OPENAI_API_KEY: {'****' + doctor.api_key[-4:] if doctor.api_key else 'MISSING'}")
-        _ = doctor.client                                     # 키/패키지 문제를 시작할 때 바로 알림
+        api_clients = [c for c in (doctor, patient, sub_answer) if isinstance(c, llm_client.LLMClient)]
+        if api_clients:
+            log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
+                f"OPENAI_API_KEY: {'****' + api_clients[0].api_key[-4:] if api_clients[0].api_key else 'MISSING'}")
+            _ = api_clients[0].client                         # 키/패키지 문제를 시작할 때 바로 알림
+        local_models = {id(c.shared): c.shared for c in (doctor, patient, sub_answer) if hasattr(c, "shared")}
+        if local_models:
+            try:
+                import transformers
+            except ImportError:
+                raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements-local.txt")
+            transformers.set_seed(args.seed)
+            for shared in local_models.values():              # 케이스를 시작하기 전에 모델부터 올린다
+                shared.load()
+                log(f"[hf] {shared.name} | device={shared.device} | transformers {transformers.__version__}")
     roles = {"doctor": doctor, "patient": patient, "sub_answer": sub_answer}
+    backends = {r: getattr(c, "backend", "mock" if args.mock else "api") for r, c in roles.items()}
 
     import voa_method
-    task = voa_method.VoATask(args, doctor, patient, sub_answer)
+    try:
+        task = voa_method.VoATask(args, doctor, patient, sub_answer)
+    except ValueError as e:                                   # 쓸 수 없는 설정 조합 (예: API 모델에 logit)
+        raise SystemExit(f"설정 오류: {e}")
     cases = load_cases(str(data_path), args.limit, args.ids)
     log(f"[data] {data_path}")
     log(f"[run] {exp} | doctor={doctor.model} (T={args.doctor_temperature}) patient={patient.model} "
         f"(T={args.patient_temperature}) sub_answer={sub_answer.model} (T={args.sub_answer_temperature}) "
-        f"reasoning_effort={effort or '-'} | cases={len(cases)} | question_type={args.question_type} "
+        f"reasoning_effort={(effort or '-') if 'api' in backends.values() else '-'} | cases={len(cases)} | "
+        f"question_type={args.question_type} "
         f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
-        f"answer_type={args.answer_type} confidence={args.confidence_metric}/{args.confidence_mode}")
+        f"answer_type={args.answer_type} confidence={args.confidence_metric}/{task.confidence_mode}")
+    if task.confidence_mode == "logit" and cases:             # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
+        import voa_prompts
+        ids = {k: sub_answer.shared.class_token_id(voa_prompts.CIP_ANSWER_PREFILL, k) for k in cases[0]["options"]}
+        log(f"[hf] C-IP 방식 확률: prefill {voa_prompts.CIP_ANSWER_PREFILL!r} 뒤 선택지 글자 토큰 id {ids}")
 
     t0, records = time.time(), []
     with open(run_dir / "dialogues.jsonl", "w", encoding="utf-8") as out:
@@ -205,6 +248,7 @@ def main():
     dropped = {r: sorted(getattr(c, "_disabled", ())) for r, c in roles.items() if getattr(c, "_disabled", None)}
     summary = {"exp_name": exp, "run_dir": str(run_dir), "data_path": str(data_path),
                "model": doctor.model, "patient_model": patient.model, "sub_answer_model": sub_answer.model,
+               "backend": backends,
                "reasoning_effort": effort, "method": "value_of_answer",
                "question_type": args.question_type, "confidence_metric": args.confidence_metric,
                "confidence_mode_used": task.confidence_mode, "confidence_fallback_reason": task.fallback_reason,

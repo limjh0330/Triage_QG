@@ -1,37 +1,43 @@
 #!/usr/bin/env bash
-# test_all_info.py / run_voa_medqa.py / run_uot_medqa.py 를 여러 모델에 대해 한 번에 돌리는 실행기.
+# test_all_info.py / run_voa_medqa.py / run_uot_medqa.py 를 여러 데이터셋 × 모델에 대해 한 번에 돌리는 실행기.
 #
 #   cd Triage-QG/sample_test
-#   ./run_shell.sh                                    # 아래 기본 설정 그대로 (모든 모델 × 모든 실험)
-#   ./run_shell.sh -m "gpt-6-luna qwen2.5-7b" -e "all_info voa"
-#   ./run_shell.sh -m qwen2.5-7b -e uot -n 3 --device cuda:0
-#   ./run_shell.sh -m "qwen2.5-7b llama-3.1-8b" -p gpt-6-luna    # 의사 모델만 바꾸고 환자는 gpt-6-luna 로 고정
+#   ./run_shell.sh                                    # 아래 기본 설정 그대로 (데이터 × 모델 × 실험)
+#   ./run_shell.sh -d medqa_dig -m "gpt-6-luna qwen2.5-7b" -e "all_info voa"
+#   ./run_shell.sh -d "medqa_dig mediq_test" -m qwen2.5-7b -n 50   # 여러 데이터셋을 차례로
+#   ./run_shell.sh -d /path/to/my_data.jsonl -m qwen2.5-7b         # 짧은 이름 대신 파일 경로도 가능
+#   ./run_shell.sh -m "qwen2.5-7b llama-3.1-8b" -p gpt-6-luna      # 의사 모델만 바꾸고 환자는 gpt-6-luna 로 고정
 #   ./run_shell.sh --voa_args "--question_type open --max_turn 5"   # 실험별 인자를 통째로 바꿈
 #   ./run_shell.sh -e voa -- --min_turn 2             # '--' 뒤의 인자는 모든 실행기에 그대로 넘김
 #   ./run_shell.sh --mock -n 2                        # API·GPU 없이 세 실행기의 코드 경로만 점검
 #   ./run_shell.sh --dry_run                          # 실행할 명령만 출력
+#   ./run_shell.sh --list_data                        # 데이터셋 짧은 이름 목록
 #
 # 설정은 (1) 아래 기본값을 고치거나 (2) 같은 이름의 환경변수로 (예: MODELS="qwen2.5-7b" ./run_shell.sh)
 # (3) 명령행 옵션으로 바꿀 수 있다. 뒤쪽이 우선한다.
 #
-# 실험 이름
-#   all_info : test_all_info.py   (context 전체 + question → 최종 답만. 기초 성능)
-#   voa      : run_voa_medqa.py   (Value_of_answer)
-#   uot      : run_uot_medqa.py   (UoT)
-# 모델 이름은 각 실행기의 --model 과 같다: API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b,
-# phi-3-small), Hugging Face id(org/name), 모델 폴더. phi-3-small 에는 --trust_remote_code 를 자동으로 붙인다.
+# 데이터셋 (-d / --data): medqa_data.py 의 짧은 이름 또는 파일 경로. 공백으로 여러 개를 주면 차례로 돈다.
+#   sample8, medqa_dev, medqa_dig, mediq_dev, mediq_test, triage_test, triage_train, triage_all, mietic, mimic
+# 실험 (-e): all_info = test_all_info.py (context 전체 → 최종 답, 기초 성능) / voa = run_voa_medqa.py / uot = run_uot_medqa.py
+# 모델 (-m): API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small), Hugging Face id, 모델 폴더.
+#   phi-3-small 에는 --trust_remote_code 를 자동으로 붙이고, 필요한 패키지(einops, tiktoken)가 없으면
+#   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: pip install -r requirements-local.txt).
 #
 # 결과: 실행마다 각 실행기가 results/<exp>_<시각>/ 을 만든다. 이 스크립트는 전체 출력을
 # results/run_shell_<시각>.log 에, 실행별 결과 요약 표를 results/run_shell_<시각>_summary.tsv 에 남긴다.
+#
+# 스크립트 전체를 main() 안에 두어 bash 가 시작할 때 끝까지 읽는다. 실행 중에 이 파일을 고치거나 서버로 다시 동기화해도
+# 지금 도는 실행은 영향을 받지 않는다 (bash 는 스크립트를 조금씩 읽어, 도중에 파일이 바뀌면 엉뚱한 줄에서 문법 오류가 난다).
 
+main() {
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-cd "$HERE"
+cd "$HERE" || exit 1
 
 # ============================================================ 기본 설정
+DATASETS="${DATASETS:-sample8}"                        # 짧은 이름 또는 경로. 공백으로 여러 개
 MODELS="${MODELS:-gpt-6-luna qwen2.5-7b llama-3.1-8b phi-3-small}"
 EXPS="${EXPS:-all_info voa uot}"
-DATA="${DATA:-clean/medqa_dev_convo_sample8.jsonl}"    # dataset/ 기준 상대 경로 또는 절대 경로
 LIMIT="${LIMIT:-}"                                     # 비우면 전체
 IDS="${IDS:-}"                                         # 공백으로 구분한 id 목록. 비우면 전체
 PATIENT_MODEL="${PATIENT_MODEL:-}"                     # voa / uot 의 환자 모델. 비우면 의사 모델과 같음
@@ -48,15 +54,13 @@ ALL_INFO_ARGS="${ALL_INFO_ARGS:---context all --question_type close}"
 VOA_ARGS="${VOA_ARGS:---question_type close --n_sub_q 3 --max_turn 10 --answer_type mean_tf}"
 UOT_ARGS="${UOT_ARGS:---flow original --candidate_mode options --answer_type mean_tf}"
 
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
-
 # ============================================================ 명령행 옵션
 EXTRA=()
 while [ $# -gt 0 ]; do
     case "$1" in
+        -d|--data|--datasets) DATASETS="$2"; shift 2 ;;
         -m|--models)        MODELS="$2"; shift 2 ;;
         -e|--exps)          EXPS="$2"; shift 2 ;;
-        -d|--data)          DATA="$2"; shift 2 ;;
         -n|--limit)         LIMIT="$2"; shift 2 ;;
         --ids)              IDS="$2"; shift 2 ;;
         -p|--patient_model) PATIENT_MODEL="$2"; shift 2 ;;
@@ -70,13 +74,111 @@ while [ $# -gt 0 ]; do
         --mock)             MOCK=1; shift ;;
         --dry_run)          DRY_RUN=1; shift ;;
         --stop_on_error)    STOP_ON_ERROR=1; shift ;;
-        -h|--help)          usage 0 ;;
+        --list_data)        "$PYTHON" medqa_data.py; return 0 ;;
+        -h|--help)          sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
         --)                 shift; EXTRA=("$@"); break ;;
-        *) echo "알 수 없는 옵션: $1  (도움말: $0 -h)" >&2; exit 2 ;;
+        *) echo "알 수 없는 옵션: $1  (도움말: $0 -h)" >&2; return 2 ;;
     esac
 done
 
 [ "$MOCK" = 1 ] && MODELS="mock"                       # mock 은 모델과 상관없으므로 실험마다 한 번씩만
+
+for e in $EXPS; do
+    script_of "$e" >/dev/null || { echo "알 수 없는 실험: $e  (all_info / voa / uot)" >&2; return 2; }
+done
+# 데이터 이름·경로를 실행 전에 모두 확인 (오타로 중간에 멈추지 않게)
+for data in $DATASETS; do
+    "$PYTHON" -c "import sys; from medqa_data import resolve_data_path; resolve_data_path(sys.argv[1])" "$data" \
+        2>/dev/null || { echo "데이터셋을 찾지 못함: $data  (목록: $0 --list_data)" >&2; return 2; }
+done
+
+mkdir -p "$OUT_DIR"
+TS="$(date +%Y%m%d_%H%M%S)"
+MASTER_LOG="$OUT_DIR/run_shell_${TS}.log"
+SUMMARY_TSV="$OUT_DIR/run_shell_${TS}_summary.tsv"
+[ "$DRY_RUN" = 1 ] && MASTER_LOG=/dev/null
+TMP_OUT="$(mktemp)"
+trap 'rm -f "$TMP_OUT"' EXIT
+
+log "[run_shell] $(date '+%F %T') | data: $DATASETS | models: $MODELS | exps: $EXPS" \
+    "| limit: ${LIMIT:-all} | ids: ${IDS:-all} | patient: ${PATIENT_MODEL:-(=doctor)}"
+[ "$DRY_RUN" = 1 ] || printf "data\texp\tmodel\tstatus\tmetrics\trun_dir\n" > "$SUMMARY_TSV"
+
+N_OK=0; N_FAIL=0; N_SKIP=0
+for data in $DATASETS; do
+  for model in $MODELS; do
+    # 모델이 요구하는 패키지가 없으면 모델을 올리기 전에 이 모델의 실행을 모두 건너뛴다
+    missing=""
+    if [ "$MOCK" != 1 ]; then
+        for pkg in $(model_packages_of "$model"); do
+            "$PYTHON" -c "import $pkg" 2>/dev/null || missing="$missing $pkg"
+        done
+    fi
+    for e in $EXPS; do
+        script="$(script_of "$e")"
+        cmd=("$PYTHON" "$script" --data "$data" --out_dir "$OUT_DIR")
+        if [ "$MOCK" = 1 ]; then
+            cmd+=(--mock)
+        else
+            cmd+=(--model "$model")
+            [ -n "$PATIENT_MODEL" ] && [ "$script" != test_all_info.py ] && cmd+=(--patient_model "$PATIENT_MODEL")
+            [ -n "$DEVICE" ] && cmd+=(--device "$DEVICE")
+            [ -n "$DTYPE" ] && cmd+=(--dtype "$DTYPE")
+            # shellcheck disable=SC2207
+            margs=($(model_args_of "$model")); [ ${#margs[@]} -gt 0 ] && cmd+=("${margs[@]}")
+        fi
+        [ -n "$LIMIT" ] && cmd+=(--limit "$LIMIT")
+        # shellcheck disable=SC2206
+        [ -n "$IDS" ] && cmd+=(--ids $IDS)
+        # shellcheck disable=SC2207
+        eargs=($(exp_args_of "$e")); [ ${#eargs[@]} -gt 0 ] && cmd+=("${eargs[@]}")
+        [ ${#EXTRA[@]} -gt 0 ] && cmd+=("${EXTRA[@]}")
+
+        log ""
+        log "################ [$e] data=$data model=$model"
+        log "\$ $(printf '%q ' "${cmd[@]}")"
+        if [ -n "$missing" ]; then
+            log "[run_shell] 건너뜀: $model 에 필요한 패키지가 없음:$missing  →  pip install$missing"
+            N_SKIP=$((N_SKIP + 1))
+            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "$model" \
+                "skip(no:${missing# })" "-" "-" >> "$SUMMARY_TSV"
+            continue
+        fi
+        [ "$DRY_RUN" = 1 ] && continue
+
+        start=$(date +%s)
+        "${cmd[@]}" 2>&1 | tee "$TMP_OUT"
+        rc=${PIPESTATUS[0]}
+        cat "$TMP_OUT" >> "$MASTER_LOG"
+        run_dir="$(grep '결과 폴더: ' "$TMP_OUT" | tail -1 | sed 's/^.*결과 폴더: //')"
+        metrics="-"
+        if [ "$rc" = 0 ] && [ -n "$run_dir" ] && [ -f "$run_dir/summary.json" ]; then
+            status=ok; N_OK=$((N_OK + 1))
+            metrics="$(metric_of "$run_dir/summary.json")"
+        else
+            status="fail(rc=$rc)"; N_FAIL=$((N_FAIL + 1))
+        fi
+        log "[run_shell] [$e] data=$data model=$model → $status ($(( $(date +%s) - start ))s) $metrics"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "$model" "$status" "$metrics" "${run_dir:--}" >> "$SUMMARY_TSV"
+        if [ "$status" != ok ] && [ "$STOP_ON_ERROR" = 1 ]; then
+            log "[run_shell] --stop_on_error: 중단"
+            break 3
+        fi
+    done
+  done
+done
+
+[ "$DRY_RUN" = 1 ] && return 0
+log ""
+log "================ run_shell summary (성공 $N_OK / 실패 $N_FAIL / 건너뜀 $N_SKIP) ================"
+column -t -s $'\t' "$SUMMARY_TSV" | tee -a "$MASTER_LOG"
+log "전체 로그: $MASTER_LOG"
+log "요약 표  : $SUMMARY_TSV"
+[ "$N_FAIL" = 0 ] && [ "$N_SKIP" = 0 ]
+}
+
+# ============================================================ 도우미
+log() { echo "$@" | tee -a "$MASTER_LOG"; }
 
 script_of() {
     case "$1" in
@@ -102,19 +204,12 @@ model_args_of() {
     esac
 }
 
-for e in $EXPS; do
-    script_of "$e" >/dev/null || { echo "알 수 없는 실험: $e  (all_info / voa / uot)" >&2; exit 2; }
-done
-
-mkdir -p "$OUT_DIR"
-TS="$(date +%Y%m%d_%H%M%S)"
-MASTER_LOG="$OUT_DIR/run_shell_${TS}.log"
-SUMMARY_TSV="$OUT_DIR/run_shell_${TS}_summary.tsv"
-[ "$DRY_RUN" = 1 ] && MASTER_LOG=/dev/null
-TMP_OUT="$(mktemp)"
-trap 'rm -f "$TMP_OUT"' EXIT
-
-log() { echo "$@" | tee -a "$MASTER_LOG"; }
+# 모델마다 추가로 필요한 파이썬 패키지 (import 이름)
+model_packages_of() {
+    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+        *phi-3-small*) echo "einops tiktoken" ;;
+    esac
+}
 
 # summary.json → 한 줄 지표 (실행기마다 지표 이름이 다르다)
 metric_of() {
@@ -132,62 +227,5 @@ print(" ".join(out))
 PY
 }
 
-log "[run_shell] $(date '+%F %T') | models: $MODELS | exps: $EXPS | data: $DATA" \
-    "| limit: ${LIMIT:-all} | ids: ${IDS:-all} | patient: ${PATIENT_MODEL:-(=doctor)}"
-[ "$DRY_RUN" = 1 ] || printf "exp\tmodel\tstatus\tmetrics\trun_dir\n" > "$SUMMARY_TSV"
-
-N_OK=0; N_FAIL=0
-for model in $MODELS; do
-    for e in $EXPS; do
-        script="$(script_of "$e")"
-        cmd=("$PYTHON" "$script" --data "$DATA" --out_dir "$OUT_DIR")
-        if [ "$MOCK" = 1 ]; then
-            cmd+=(--mock)
-        else
-            cmd+=(--model "$model")
-            [ -n "$PATIENT_MODEL" ] && [ "$script" != test_all_info.py ] && cmd+=(--patient_model "$PATIENT_MODEL")
-            [ -n "$DEVICE" ] && cmd+=(--device "$DEVICE")
-            [ -n "$DTYPE" ] && cmd+=(--dtype "$DTYPE")
-            # shellcheck disable=SC2207
-            margs=($(model_args_of "$model")); [ ${#margs[@]} -gt 0 ] && cmd+=("${margs[@]}")
-        fi
-        [ -n "$LIMIT" ] && cmd+=(--limit "$LIMIT")
-        # shellcheck disable=SC2206
-        [ -n "$IDS" ] && cmd+=(--ids $IDS)
-        # shellcheck disable=SC2207
-        eargs=($(exp_args_of "$e")); [ ${#eargs[@]} -gt 0 ] && cmd+=("${eargs[@]}")
-        [ ${#EXTRA[@]} -gt 0 ] && cmd+=("${EXTRA[@]}")
-
-        log ""
-        log "################ [$e] model=$model"
-        log "\$ ${cmd[*]}"
-        [ "$DRY_RUN" = 1 ] && continue
-
-        start=$(date +%s)
-        "${cmd[@]}" 2>&1 | tee "$TMP_OUT"
-        rc=${PIPESTATUS[0]}
-        cat "$TMP_OUT" >> "$MASTER_LOG"
-        run_dir="$(grep '결과 폴더: ' "$TMP_OUT" | tail -1 | sed 's/^.*결과 폴더: //')"
-        metrics="-"
-        if [ "$rc" = 0 ] && [ -f "$run_dir/summary.json" ]; then
-            status=ok; N_OK=$((N_OK + 1))
-            metrics="$(metric_of "$run_dir/summary.json")"
-        else
-            status="fail(rc=$rc)"; N_FAIL=$((N_FAIL + 1))
-        fi
-        log "[run_shell] [$e] model=$model → $status ($(( $(date +%s) - start ))s) $metrics"
-        printf "%s\t%s\t%s\t%s\t%s\n" "$e" "$model" "$status" "$metrics" "${run_dir:--}" >> "$SUMMARY_TSV"
-        if [ "$status" != ok ] && [ "$STOP_ON_ERROR" = 1 ]; then
-            log "[run_shell] --stop_on_error: 중단"
-            break 2
-        fi
-    done
-done
-
-[ "$DRY_RUN" = 1 ] && exit 0
-log ""
-log "================ run_shell summary (성공 $N_OK / 실패 $N_FAIL) ================"
-column -t -s $'\t' "$SUMMARY_TSV" | tee -a "$MASTER_LOG"
-log "전체 로그: $MASTER_LOG"
-log "요약 표  : $SUMMARY_TSV"
-[ "$N_FAIL" = 0 ]
+main "$@"
+exit $?

@@ -4,6 +4,7 @@
     cd Triage-QG/sample_test
     python run_uot_medqa.py                 # gpt-6-luna (reasoning.effort=none)
     python run_uot_medqa.py --mock          # API 없이 코드 경로만 점검
+    python run_uot_medqa.py --model qwen2.5-7b   # 로컬 모델 (의사 / 환자가 한 모델을 공유)
 
 한 케이스의 흐름 (method.py, 원본 src/uot/method.py 와 같은 순서)
   1. 의사는 context[0] + question 만 알고 시작. 후보 Ω = 선택지(options) 또는 LLM 이 제안한 진단(open)
@@ -27,14 +28,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import llm_client                                              # noqa: E402
-from medqa_data import DATA_ROOT, DEFAULT_DATA, load_cases, resolve_data_path   # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, load_cases, resolve_data_path   # noqa: E402
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description="UoT on MedQA convo samples")
     g = ap.add_argument_group("data / output")
     g.add_argument("--data", default=DEFAULT_DATA,
-                   help=f"데이터 파일. 상대 경로는 {DATA_ROOT} 기준 (절대 경로도 가능)")
+                   help=f"데이터 짧은 이름(sample8, medqa_dig, mediq_test 등. python medqa_data.py 로 목록) 또는 "
+                        f"파일 경로. 상대 경로는 {DATA_ROOT} 기준 (절대 경로도 가능)")
     g.add_argument("--limit", type=int, default=None, help="앞에서 N건만")
     g.add_argument("--ids", nargs="*", default=None, help="이 id 만 실행")
     g.add_argument("--out_dir", default=str(HERE / "results"))
@@ -42,12 +44,21 @@ def parse_args():
     g.add_argument("--env_file", default=str(HERE / ".env"))
 
     g = ap.add_argument_group("model")
-    g.add_argument("--model", default=None, help="의사 모델. 기본 UOT_MODEL 또는 gpt-6-luna")
+    g.add_argument("--model", default=None,
+                   help="의사 모델. 기본 UOT_MODEL 또는 gpt-6-luna. 로컬 모델은 별칭(llama-3.1-8b, qwen2.5-7b, "
+                        "phi-3-small), Hugging Face id(org/name) 또는 모델 폴더")
     g.add_argument("--patient_model", default=None, help="환자 모델. 기본은 --model 과 같음")
     g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
     g.add_argument("--temperature", type=float, default=0.0)
     g.add_argument("--max_calls_per_case", type=int, default=400)
     g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (API 키 불필요)")
+    g.add_argument("--backend", choices=["auto", "api", "hf"], default="auto",
+                   help="auto: 모델 이름이 별칭·org/name·폴더이면 로컬(hf), 아니면 API (run_voa_medqa.py 와 같음)")
+    g.add_argument("--device", default=None, help="로컬 모델: cuda, cuda:0, mps, cpu, auto. 기본은 cuda > mps > cpu")
+    g.add_argument("--dtype", default=None, help="로컬 모델: bfloat16, float16, float32. 기본은 cuda 에서 bfloat16")
+    g.add_argument("--trust_remote_code", action="store_true", help="로컬 모델: Phi-3-small 에 필요")
+    g.add_argument("--attn_implementation", default=None, help="로컬 모델: 예) flash_attention_2, eager")
+    g.add_argument("--seed", type=int, default=0, help="로컬 모델의 표본 추출 seed")
 
     g = ap.add_argument_group("대화 흐름")
     g.add_argument("--flow", choices=["original", "medqa"], default="original",
@@ -118,8 +129,11 @@ def main():
         "UOT_REASONING_EFFORT", llm_client.DEFAULT_REASONING_EFFORT)
     patient_model = args.patient_model or os.getenv("UOT_PATIENT_MODEL") or model
 
-    exp = args.exp_name or (f"uot_{args.data}_{args.flow}_{args.candidate_mode}_{args.answer_type}_"
-                            f"{'mock' if args.mock else model}")
+    import hf_client
+    is_local = lambda m: args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(m))
+    model_tag = hf_client.short_name(model) if is_local(model) else model      # 폴더 이름에 '/' 가 들어가지 않게
+    exp = args.exp_name or (f"uot_{data_tag(args.data)}_{args.flow}_{args.candidate_mode}_{args.answer_type}_"
+                            f"{'mock' if args.mock else model_tag}")
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
@@ -134,13 +148,31 @@ def main():
         from mock_llm import MockLLM
         llm = patient = MockLLM()
     else:
-        mk = lambda m: llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=args.temperature,
-                                            max_calls_per_case=args.max_calls_per_case)
+        def mk(m):
+            if is_local(m):                                      # 로컬 모델: UoT 는 chat() 만 쓰므로 HFChatClient 를 그대로 쓴다
+                shared = hf_client.get_shared_model(m, args.device, args.dtype, args.trust_remote_code,
+                                                    args.attn_implementation)
+                return hf_client.HFChatClient(shared, temperature=args.temperature,
+                                              max_calls_per_case=args.max_calls_per_case)
+            return llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=args.temperature,
+                                        max_calls_per_case=args.max_calls_per_case)
         llm = mk(model)
         patient = llm if patient_model == model else mk(patient_model)
-        log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
-            f"OPENAI_API_KEY: {'****' + llm.api_key[-4:] if llm.api_key else 'MISSING'}")
-        _ = llm.client                                           # 키/패키지 문제를 시작할 때 바로 알림
+        api_clients = [c for c in (llm, patient) if isinstance(c, llm_client.LLMClient)]
+        if api_clients:
+            log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
+                f"OPENAI_API_KEY: {'****' + api_clients[0].api_key[-4:] if api_clients[0].api_key else 'MISSING'}")
+            _ = api_clients[0].client                            # 키/패키지 문제를 시작할 때 바로 알림
+        local_models = {id(c.shared): c.shared for c in (llm, patient) if hasattr(c, "shared")}
+        if local_models:
+            try:
+                import transformers
+            except ImportError:
+                raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements-local.txt")
+            transformers.set_seed(args.seed)
+            for shared in local_models.values():                 # 케이스를 시작하기 전에 모델부터 올린다
+                shared.load()
+                log(f"[hf] {shared.name} | device={shared.device} | transformers {transformers.__version__}")
 
     import method                                                # 원본 uot 패키지 import + LLM 함수 교체
     import uot_bridge as B

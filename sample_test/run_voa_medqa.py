@@ -40,14 +40,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import llm_client                                              # noqa: E402
-from medqa_data import DATA_ROOT, DEFAULT_DATA, load_cases, resolve_data_path   # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, load_cases, resolve_data_path   # noqa: E402
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Value_of_answer on MedQA convo samples")
     g = ap.add_argument_group("data / output")
     g.add_argument("--data", default=DEFAULT_DATA,
-                   help=f"데이터 파일. 상대 경로는 {DATA_ROOT} 기준 (절대 경로도 가능)")
+                   help=f"데이터 짧은 이름(sample8, medqa_dig, mediq_test 등. python medqa_data.py 로 목록) 또는 "
+                        f"파일 경로. 상대 경로는 {DATA_ROOT} 기준 (절대 경로도 가능)")
     g.add_argument("--limit", type=int, default=None, help="앞에서 N건만")
     g.add_argument("--ids", nargs="*", default=None, help="이 id 만 실행")
     g.add_argument("--out_dir", default=str(HERE / "results"))
@@ -163,7 +164,7 @@ def main():
     import hf_client
     is_local = lambda m: args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(m))
     model_tag = hf_client.short_name(model) if is_local(model) else model      # 폴더 이름에 '/' 가 들어가지 않게
-    exp = args.exp_name or (f"voa_{args.data}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
+    exp = args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
                             f"{'mock' if args.mock else model_tag}")
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)

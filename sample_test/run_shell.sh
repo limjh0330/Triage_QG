@@ -3,7 +3,7 @@
 #
 #   cd Triage-QG/sample_test
 #   ./run_shell.sh                                    # 아래 기본 설정 그대로 (데이터 × 모델 × 실험)
-#   ./run_shell.sh -d medqa_dig -m "gpt-6-luna qwen2.5-7b" -e "all_info voa"
+#   ./run_shell.sh -d medqa_dig -m "llama-3.1-8b" -e "all_info voa"
 #   ./run_shell.sh -d "medqa_dig mediq_test" -m qwen2.5-7b -n 50   # 여러 데이터셋을 차례로
 #   ./run_shell.sh -d /path/to/my_data.jsonl -m qwen2.5-7b         # 짧은 이름 대신 파일 경로도 가능
 #   ./run_shell.sh -m "qwen2.5-7b llama-3.1-8b" -p gpt-6-luna      # 의사 모델만 바꾸고 환자는 gpt-6-luna 로 고정

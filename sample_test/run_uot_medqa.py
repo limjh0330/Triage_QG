@@ -10,7 +10,7 @@
   1. 의사는 context[0] + question 만 알고 시작. 후보 Ω = 선택지(options) 또는 LLM 이 제안한 진단(open)
   2. 후보가 1개 남으면 질문하지 않고 그 후보를 정답으로 결정하고 끝낸다. 그 전까지 매 턴 get_guesser_response():
        후보 2개 → 가르는 질문(tiebreak) / 초반 60% 턴 → 원본 select() / 그 외 → 진단을 직접 묻는 질문
-  3. UoT 질문에는 환자가 기록(facts_old + atomic_facts)만 보고 Yes/No 로 시작해 답하고, 그 응답으로 Ω 를 줄인다
+  3. UoT 질문에는 환자가 기록(facts_old)만 보고 Yes/No 로 시작해 답하고, 그 응답으로 Ω 를 줄인다
   4. 진단 질문이 정답이면 성공("You guessed it."), max_turn 까지 못 맞히면 실패
 """
 from __future__ import annotations

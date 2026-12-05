@@ -119,6 +119,7 @@ class HFModel:
         if self.attn_implementation:
             kw["attn_implementation"] = self.attn_implementation
         try:
+            from packaging.version import Version 
             dtype_kwargs = (
                 {"dtype": dtype}
                 if Version(transformers.__version__) >= Version("5.0.0")

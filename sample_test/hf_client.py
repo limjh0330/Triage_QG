@@ -119,7 +119,17 @@ class HFModel:
         if self.attn_implementation:
             kw["attn_implementation"] = self.attn_implementation
         try:
-            model = AutoModelForCausalLM.from_pretrained(self.name, dtype=dtype, **kw)
+            dtype_kwargs = (
+                {"dtype": dtype}
+                if Version(transformers.__version__) >= Version("5.0.0")
+                else {"torch_dtype": dtype}
+            )
+
+            model = AutoModelForCausalLM.from_pretrained(
+                self.name,
+                **dtype_kwargs,
+                **kw
+            )
         except TypeError:                      # 오래된 transformers 는 torch_dtype 이름을 쓴다
             model = AutoModelForCausalLM.from_pretrained(self.name, torch_dtype=dtype, **kw)
         if not sharded:

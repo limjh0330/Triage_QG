@@ -112,6 +112,10 @@ def parse_args():
                         "tf: yes/no (기록에 없는 내용도 No → 후보가 됨)")
     g.add_argument("--patient_sources", nargs="+", choices=["facts_old", "atomic_facts", "context0"],
                    default=["facts_old"], help="환자가 답할 때 보는 정보")
+    g.add_argument("--include_not_record", "--include-not-record", dest="include_not_record", action="store_true",
+                   help="mean_tf: 기록에 없다는 응답(not_recorded)을 받은 질문도 그 턴의 후보로 넣어 확신도 변화를 비교하고, "
+                        "채택되면 그 응답을 정보에 넣어 예상 정답·최종 답을 계산한다. 채택되지 않은 not_recorded 질문은 "
+                        "다음 턴으로 이월하지 않는다 (이월은 yes/no 질문만). tf 에서는 not_recorded 가 없어 효과 없음")
     args = ap.parse_args()
     if args.confidence_metric is None:
         args.confidence_metric = "switch_margin" if args.question_type == "close" else "max_prob"
@@ -140,6 +144,7 @@ def summarize(records):
         "mean_turns": mean("n_turns"), "mean_selected_questions": mean("n_selected"),
         "mean_patient_questions": mean("n_patient_questions"),
         "mean_yes": mean("n_yes"), "mean_no": mean("n_no"), "mean_not_recorded": mean("n_not_recorded"),
+        "mean_selected_not_recorded": mean("n_selected_not_recorded"),   # --include_not_record 로 채택된 not_recorded 질문 수
         "mean_initial_confidence": mean_known("initial_confidence"),
         "mean_final_confidence": mean_known("final_confidence"),
         "mean_initial_gold_prob": mean_known("initial_gold_prob"),      # close 전용
@@ -165,7 +170,7 @@ def main():
     is_local = lambda m: args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(m))
     model_tag = hf_client.short_name(model) if is_local(model) else model      # 폴더 이름에 '/' 가 들어가지 않게
     exp = args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
-                            f"{'mock' if args.mock else model_tag}")
+                            f"{'inclNR_' if args.include_not_record else ''}{'mock' if args.mock else model_tag}")
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
@@ -219,7 +224,8 @@ def main():
         f"reasoning_effort={(effort or '-') if 'api' in backends.values() else '-'} | cases={len(cases)} | "
         f"question_type={args.question_type} "
         f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
-        f"answer_type={args.answer_type} confidence={args.confidence_metric}/{task.confidence_mode}")
+        f"answer_type={args.answer_type} confidence={args.confidence_metric}/{task.confidence_mode}"
+        + (" include_not_record=True" if args.include_not_record else ""))
     if task.confidence_mode == "logit" and cases:             # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
         import voa_prompts
         ids = {k: sub_answer.shared.class_token_id(voa_prompts.CIP_ANSWER_PREFILL, k) for k in cases[0]["options"]}

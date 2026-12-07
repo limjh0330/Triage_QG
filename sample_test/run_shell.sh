@@ -7,8 +7,9 @@
 #   ./run_shell.sh -d "medqa_dig mediq_test" -m qwen2.5-7b -n 50   # 여러 데이터셋을 차례로
 #   ./run_shell.sh -d /path/to/my_data.jsonl -m qwen2.5-7b         # 짧은 이름 대신 파일 경로도 가능
 #   ./run_shell.sh -m "qwen2.5-7b llama-3.1-8b" -p gpt-6-luna      # 의사 모델만 바꾸고 환자는 gpt-6-luna 로 고정
-#   ./run_shell.sh --voa_args "--question_type open --max_turn 5"   # 실험별 인자를 통째로 바꿈
+#   ./run_shell.sh --voa_args "--answer_type mean_tf tf --max_turn 5"   # 실험별 인자를 통째로 바꿈
 #   ./run_shell.sh -e voa -- --min_turn 2             # '--' 뒤의 인자는 모든 실행기에 그대로 넘김
+#   ./run_shell.sh -e uot -m phi-3-small -j 8         # uot 케이스 8개를 동시에 진행 (로컬 모델은 배치 디코딩)
 #   ./run_shell.sh --mock -n 2                        # API·GPU 없이 세 실행기의 코드 경로만 점검
 #   ./run_shell.sh --dry_run                          # 실행할 명령만 출력
 #   ./run_shell.sh --list_data                        # 데이터셋 짧은 이름 목록
@@ -22,6 +23,9 @@
 # 모델 (-m): API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small), Hugging Face id, 모델 폴더.
 #   phi-3-small 에는 --trust_remote_code 를 자동으로 붙이고, 필요한 패키지(einops, tiktoken)가 없으면
 #   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: pip install -r requirements-local.txt).
+#
+# uot 병렬 (-j / --uot_parallel): run_uot_medqa.py 의 --n_parallel. 로컬 모델은 동시에 진행하는 케이스들의 생성 요청을
+#   묶어 배치로 디코딩해 훨씬 빠르다. 배치 연산은 bs=1 과 수치가 조금 달라 -j 1 과 출력이 같지는 않다. 1 이면 기존과 같은 순차 실행.
 #
 # 결과: 실행마다 각 실행기가 results/<exp>_<시각>/ 을 만든다. 이 스크립트는 전체 출력을
 # results/run_shell_<시각>.log 에, 실행별 결과 요약 표를 results/run_shell_<시각>_summary.tsv 에 남긴다.
@@ -53,6 +57,7 @@ STOP_ON_ERROR="${STOP_ON_ERROR:-0}"                    # 1 이면 한 실행이 
 ALL_INFO_ARGS="${ALL_INFO_ARGS:---context all --question_type close}"
 VOA_ARGS="${VOA_ARGS:---question_type close --n_sub_q 3 --max_turn 10 --answer_type mean_tf}"
 UOT_ARGS="${UOT_ARGS:---flow original --candidate_mode options --answer_type mean_tf}"
+UOT_PARALLEL="${UOT_PARALLEL:-1}"                      # uot 에서 동시에 진행할 케이스 수 (--n_parallel)
 
 # ============================================================ 명령행 옵션
 EXTRA=()
@@ -71,11 +76,12 @@ while [ $# -gt 0 ]; do
         --all_info_args)    ALL_INFO_ARGS="$2"; shift 2 ;;
         --voa_args)         VOA_ARGS="$2"; shift 2 ;;
         --uot_args)         UOT_ARGS="$2"; shift 2 ;;
+        -j|--uot_parallel)  UOT_PARALLEL="$2"; shift 2 ;;
         --mock)             MOCK=1; shift ;;
         --dry_run)          DRY_RUN=1; shift ;;
         --stop_on_error)    STOP_ON_ERROR=1; shift ;;
         --list_data)        "$PYTHON" medqa_data.py; return 0 ;;
-        -h|--help)          sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
+        -h|--help)          sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
         --)                 shift; EXTRA=("$@"); break ;;
         *) echo "알 수 없는 옵션: $1  (도움말: $0 -h)" >&2; return 2 ;;
     esac
@@ -193,7 +199,7 @@ exp_args_of() {
     case "$(script_of "$1")" in
         test_all_info.py) echo "$ALL_INFO_ARGS" ;;
         run_voa_medqa.py) echo "$VOA_ARGS" ;;
-        run_uot_medqa.py) echo "$UOT_ARGS" ;;
+        run_uot_medqa.py) echo "$UOT_ARGS --n_parallel $UOT_PARALLEL" ;;
     esac
 }
 

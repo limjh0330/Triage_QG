@@ -17,14 +17,15 @@ original (기본) : 원본 ``src/uot/method.py`` 의 get_guesser_response / get_
     후보 1개를 정답으로 결정하는 것도 원본과 다르다. 원본은 "Are you experiencing X?" 로 한 턴을 써서 묻고,
     틀리면 후보 목록 없이 다른 진단을 계속 묻는다.
 
-medqa : 끝까지 UoT 로 질문하고(후보 2개면 tiebreak), 마지막에 선택지 글자로 한 번 답한다 → converse_medqa()
+medqa : Ω 가 1개가 되거나 max_turn 에 닿을 때까지 UoT 로 질문하고(후보 2개면 tiebreak), 끝에 답을 정한다
+        → converse_medqa().  Ω 가 1개면 그 선택지, 2개 이상 남았으면 VoA 최종 답과 같은 방식으로 지금까지의 대화를 보고
+        Ω 안에서 하나를 고른다 (final_answer)
 """
 from __future__ import annotations
 
-import re
-
 import medqa_prompts as P
 import uot_bridge as B
+import voa_method as V
 
 U = B.U
 UOT_PHASE = 0.6               # 원본: ques_id < int(max_turn * 0.6) 일 때만 UoT
@@ -65,10 +66,15 @@ def _ask_diagnosis(task, instruction: str, items) -> str:
 
 
 def _select(task, node):
-    """원본 select(). 이미 물어본 질문이 뽑히면 None."""
+    """원본 select(): expand → 후보 노드 중 UoTNode.reward 최대. 이미 물어본 질문은 후보에서 뺀다.
+    반환: (노드, reward 표). 트리를 만들지 못했거나 남은 후보가 없으면 (None, [])."""
     with B.quiet(task):
-        n = U.select(task, node)                           # expand → 후보 노드 중 UoTNode.reward 최대
-        if n and n.question not in [q for q, _ in task.history]:
+        if U.select(task, node) is None:
+            return None, []
+        asked = [q for q, _ in task.history]
+        cands = [c for c in node.find_children_sep() or [] if not B._was_asked(c.question, asked)]
+        if cands:
+            n = max(cands, key=lambda c: c.reward)         # 물어본 질문이 없으면 U.select 와 같은 노드
             return n, B.reward_table(node, n)
     return None, []
 
@@ -78,7 +84,7 @@ def get_guesser_response(task, ques_id: int, node):
 
     후보가 1개인 경우는 converse() 가 먼저 처리하므로 여기로 오지 않는다."""
     if len(node.items) == 2 and task.tiebreak and ques_id < task.max_turn:
-        n, table = B.tiebreak_question(task, node)         # 두 후보를 가르는 질문 1개
+        n, table = B.tiebreak_question(task, node)         # 두 후보를 가르는 질문
         if n:
             return n.question, "tiebreak", table
 
@@ -151,6 +157,7 @@ def _common_record(task, case, omega_init, node, turns) -> dict:
     return {
         "id": case["id"], "flow": task.flow, "target": case["answer"], "answer_idx": case["answer_idx"],
         "options": case["options"], "doctor_initial_info": task.doctor_info(), "answer_type": task.answer_type,
+        "include_not_record": task.include_not_record,
         "omega_init": omega_init, "omega_final": list(node.items),
         "gold_in_omega_final": any(B.canon(i, [case["answer"]]) for i in node.items),
         "turns": turns,
@@ -222,21 +229,62 @@ def converse(task, case: dict, log) -> dict:
 
 
 # ---------------------------------------------------------------------- flow = medqa
-def final_choice(task, letters):
-    """의사 대화 내역을 보고 letters 중 하나를 고른다. 반환: 글자 또는 None."""
-    c = task.case
-    opts = "\n".join(f"{k}. {c['options'][k]}" for k in letters)
-    prompt = P.final_choice_prompt.format(question=c["question"], item_list_str=opts)
-    rsp = task.llm.chat(task.guesser_messages(prompt), max_tokens=20, tag="final", meta={"letters": letters})
-    m = re.search(r"\b([A-Z])\b", rsp.strip().upper())
-    if m and m.group(1) in letters:
-        return m.group(1)
-    hit = B.canon(rsp, [c["options"][k] for k in letters], cutoff=0.6)
-    return next((k for k in letters if c["options"][k] == hit), None)
+FINAL_TOP_LOGPROBS = 5        # API 모델의 logprob 방식에서 읽는 후보 토큰 수 (run_voa_medqa.py --top_logprobs 기본값)
+
+
+class _VoAAnswerer:
+    """voa_method.answer_confidence 에 VoATask 대신 넘기는 설정 묶음. 선택지를 letters 로 좁힌 케이스를 쓴다.
+
+    확률 계산 방식은 run_voa_medqa.py --confidence_mode auto 와 같다 (task.final_mode)
+      로컬 모델 : logit   — C-IP 방식. 다음 토큰 logit 중 선택지 글자 토큰만 골라 softmax
+      API 모델  : logprob — 답 글자 토큰의 top_logprobs. 모델이 logprobs 를 거부하면 verbalized 로 바꾼다"""
+    question_type, confidence_metric, close = "close", "max_prob", True
+
+    def __init__(self, task, letters):
+        c = task.case
+        self.case = {**c, "options": {k: c["options"][k] for k in letters}}
+        self.sub_answer_llm = task.llm
+        self.confidence_mode = task.final_mode
+        self.auto_fallback = task.final_mode == "logprob"
+        self.top_logprobs = FINAL_TOP_LOGPROBS
+        self.fallback_reason = None
+        self.notes = task.notes
+        self._conf_cache = {}
+
+    @property
+    def letters(self):
+        return list(self.case["options"].keys())
+
+    def options_str(self):
+        return "\n".join(f"{k}. {v}" for k, v in self.case["options"].items())
+
+
+def final_answer(task, letters):
+    """지금까지의 대화를 보고 letters 중 하나를 고른다. VoA 의 최종 답(sub_answer_llm 의 예상 정답)과 같은 방식.
+
+    정보 = 초기 정보(context[0]) + 질문/응답. 기록에 없다는 응답(not_recorded)의 질문은 VoA 기본처럼 넣지 않고,
+    --include_not_record 이면 VoA --include_not_record 처럼 그 응답('not in my record')도 그대로 넣는다.
+    선택지별 확률에서 가장 큰 글자를 고른다. 확률을 읽지 못하면 VoA 처럼 균등 분포 → 첫 글자 (notes 에 남는다).
+    반환: (글자, {"mode": 계산 방식, "probs": {글자: 확률}})"""
+    info = [(q, a) for q, a in task.history
+            if task.include_not_record or B.answer_label(a, task.answer_type) != "not_recorded"]
+    answerer = _VoAAnswerer(task, letters)
+    conf = V.answer_confidence(answerer, info)
+    task.final_mode = answerer.confidence_mode             # logprobs 를 거부해 verbalized 로 바뀌면 다음 케이스부터 그대로
+    return conf["pred"], {"mode": conf["mode"], "probs": {k: round(float(v), 4) for k, v in conf["probs"].items()}}
+
+
+def _fmt_probs(f) -> str:
+    return f"{f['mode']} " + "{" + ", ".join(f"{k}: {v:.2f}" for k, v in f["probs"].items()) + "}"
 
 
 def converse_medqa(task, case: dict, log) -> dict:
-    """끝까지 UoT 로 질문 → 후보 2개면 tiebreak → 마지막에 선택지 글자로 한 번 답한다."""
+    """Ω 가 1개가 되거나 max_turn 에 닿을 때까지 질문한다 → 마지막에 선택지 글자로 한 번 답한다.
+    질문 생성·선택은 원본 UoT 의 것만 쓴다 (generate_prompt 생성, UoTNode.reward 최대 선택).
+
+    후보 3개 이상 : 원본 select().                                질문을 못 내면 stop=no_question
+    후보 2개      : tiebreak_question (원본 select 의 첫 층과 같음). 질문을 못 내면 stop=omega_two (--no_tiebreak 이면 바로)
+    응답으로 후보가 안 줄면(not_recorded 등) 다음 턴에 다른 질문을 만든다."""
     task.start_case(case)
     node = _first_node(task, case, log)
     omega_init = list(node.items)
@@ -249,12 +297,10 @@ def converse_medqa(task, case: dict, log) -> dict:
             stop = "omega_single" if node.items else "omega_empty"
             break
         if node.is_terminal:                               # 후보 2개
-            n, table = B.tiebreak_question(task, node) if task.tiebreak else (None, [])
-            kind = "tiebreak"
+            (n, table), kind = (B.tiebreak_question(task, node) if task.tiebreak else (None, [])), "tiebreak"
         else:
-            n, table = _select(task, node)
-            kind = "uot"
-        if n is None:
+            (n, table), kind = _select(task, node), "uot"
+        if n is None:                                      # 원본 생성으로 쓸 수 있는 질문을 얻지 못함
             stop = "omega_two" if node.is_terminal else "no_question"
             break
         node, turn = _ask_from_record(task, node, n.question, kind, table, count + 1, log)
@@ -266,20 +312,25 @@ def converse_medqa(task, case: dict, log) -> dict:
 
     omega_letters = sorted({k for k in letters
                             if any(B.canon(i, opt_texts) == case["options"][k] for i in node.items)})
-    pred_dialogue = final_choice(task, letters)            # 대화만 보고 전체 선택지에서 선택
+    pred_dialogue, final_dialogue = final_answer(task, letters)   # 대화만 보고 전체 선택지에서 선택
+    final = None
     if task.candidate_mode == "open":
-        pred, source = pred_dialogue, "llm_all_options"
+        pred, source, final = pred_dialogue, "llm_all_options", final_dialogue
     elif len(omega_letters) == 1:
         pred, source = omega_letters[0], "uot_single"      # UoT 가 하나로 좁힘
-    else:
-        pred, source = final_choice(task, omega_letters or letters), "llm_within_omega"
+    else:                                                  # Ω 가 2개 이상 남음 → 대화를 보고 Ω 안에서 하나를 고른다
+        pred, final = final_answer(task, omega_letters or letters)
+        source = "llm_within_omega" if omega_letters else "llm_all_options"
     gold = case["answer_idx"]
     rec = _common_record(task, case, omega_init, node, turns)
     rec.update({
         "n_questions": count, "stop_reason": stop,
         "prediction": pred, "prediction_source": source, "correct": pred == gold,
+        "final_answer_mode": final["mode"] if final else None,      # logit | logprob | verbalized (uot_single 이면 None)
+        "final_probs": final["probs"] if final else None,           # 고른 범위(Ω 또는 전체 선택지) 안의 선택지별 확률
         "prediction_dialogue_only": pred_dialogue, "correct_dialogue_only": pred_dialogue == gold,
+        "dialogue_only_probs": final_dialogue["probs"],
     })
-    log(f"  stop={stop}  pred={pred} ({source})  dialogue_only={pred_dialogue}  gold={gold}  "
-        f"{'O' if rec['correct'] else 'X'}")
+    log(f"  stop={stop}  pred={pred} ({source}{', ' + _fmt_probs(final) if final else ''})  "
+        f"dialogue_only={pred_dialogue}  gold={gold}  {'O' if rec['correct'] else 'X'}")
     return rec

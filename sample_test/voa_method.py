@@ -8,7 +8,8 @@
   3. 새 질문마다 patient_llm 의 응답을 받는다 → t_qa   (환자는 run_uot_medqa 와 같은 프롬프트, 기본 mean_tf)
        - yes / no        → 환자 기록에 정보가 있어 답한 질문. 후보가 된다
        - not_recorded    → no_recorded 목록에 넣고, 다음 질문 생성 때 doctor_llm 에게 알려 다시 묻지 않게 한다
-  4. 후보(이월된 answered_q + 이번 턴의 yes/no 질문)마다 sub_answer_llm 으로 정답 확신도를 구한다
+                           --include_not_record 이면 이번 턴에 한해 후보도 된다 (응답 'not in my record' 를 그대로 정보로 씀)
+  4. 후보(이월된 answered_q + 이번 턴의 yes/no 질문 [+ not_recorded 질문])마다 sub_answer_llm 으로 정답 확신도를 구한다
        t_before_confidence = 지금까지의 정보만 있을 때의 확신도        (t-1 시점)
        t_after_confidence  = 그 질문/응답을 하나 더했을 때의 확신도    (t 시점)
        delta_of_confidence = t_after_confidence - t_before_confidence
@@ -16,7 +17,7 @@
       t-1 예상 정답의 확신도가 줄어든 양을 더한 값)
      delta_of_confidence 가 최대인 질문을 채택해 정보에 더한다
   5. 채택되지 않은 후보는 answered_q 로 남아 다음 턴에 (늘어난 정보 기준으로) 다시 비교된다.
-     answered_q 에는 환자 기록에 정보가 있어 답을 받은 질문만 들어간다 (not_recorded 질문은 이월되지 않는다)
+     answered_q 에는 환자 기록에 정보가 있어 답을 받은 질문만 들어간다 (not_recorded 질문은 채택되지 않으면 버린다)
   6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈춘다.
      최종 답 = 마지막 정보에서 sub_answer_llm 이 낸 예상 정답 (doctor_llm 은 언제 멈출지만 정한다)
 
@@ -48,7 +49,8 @@ PARSE_RETRIES = 2                     # 의사 응답에서 질문을 못 읽었
 LOGPROB_MAX_TOKENS = 16
 OPEN_MAX_TOKENS = 32                  # open: 자유 서술 답의 최대 길이
 METRICS = ("switch_margin", "max_prob", "prev_answer", "post_answer", "entropy")
-ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 후보·answered_q 가 된다
+ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 answered_q 로 이월된다
+                                      # (후보는 이 둘. --include_not_record 이면 그 턴의 not_recorded 질문도 후보)
 
 
 # ====================================================================== 설정 묶음 + 현재 케이스 상태
@@ -62,6 +64,8 @@ class VoATask:
         self.min_turn = args.min_turn                    # 이 개수만큼 질문을 채택하기 전에는 답변을 허용하지 않음
         self.question_type = args.question_type          # close: 의사·sub_answer 가 선택지를 봄 | open: 안 봄
         self.answer_type = args.answer_type              # mean_tf: yes/no/not_recorded | tf: yes/no
+        # --include_not_record: not_recorded 응답을 받은 질문도 그 턴의 후보로 비교하고, 채택되면 정보에 넣는다 (이월은 안 함)
+        self.include_not_record = bool(getattr(args, "include_not_record", False))
         self.patient_sources = list(args.patient_sources)
         self.confidence_metric = args.confidence_metric  # switch_margin | max_prob | prev_answer | post_answer | entropy
         # 확률을 읽는 방식. auto: 로컬 모델(전체 logit 을 읽을 수 있음) + close 이면 C-IP 방식 logit,
@@ -665,7 +669,9 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
         all_qa += t_qa
         carried = list(answered_q)
         # 후보 = 이월된 answered_q + 이번 턴에 환자가 기록을 보고 답한(yes/no) 질문
-        candidates = carried + [dict(x, born_turn=t) for x in t_qa if x["label"] in ANSWERED]
+        #        (+ --include_not_record: 이번 턴의 not_recorded 질문. 채택되지 않으면 이월하지 않는다)
+        cand_labels = ANSWERED + (("not_recorded",) if task.include_not_record else ())
+        candidates = carried + [dict(x, born_turn=t) for x in t_qa if x["label"] in cand_labels]
         for x in t_qa:
             if x["label"] not in ANSWERED:                         # not_recorded (드물게 other) → 이월하지 않고 다시 묻지 않을 목록으로
                 no_recorded.append(x["question"])
@@ -723,11 +729,11 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
 
         # ---- 5. 채택 / 이월
         if best is None:
-            log("      → 후보 없음 (새 질문이 모두 not_recorded) → 채택 없이 다음 턴")
+            log("      → 후보 없음 (새 질문이 모두 후보에서 빠짐) → 채택 없이 다음 턴")
         else:
             c = best["cand"]
             info.append((c["question"], c["answer"]))
-            answered_q = [r["cand"] for r in rows if r is not best]
+            answered_q = [r["cand"] for r in rows if r is not best and r["cand"]["label"] in ANSWERED]
             before = best["after"]
             turn["selected"] = {"question": c["question"], "answer": c["answer"], "label": c["label"],
                                 "born_turn": c["born_turn"],
@@ -755,7 +761,8 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
     rec = {
         "id": case["id"], "method": "value_of_answer",
         "question_type": task.question_type, "confidence_metric": metric, "confidence_mode": task.confidence_mode,
-        "answer_type": task.answer_type, "n_sub_q": task.n_sub_q, "max_turn": task.max_turn,
+        "answer_type": task.answer_type, "include_not_record": task.include_not_record,
+        "n_sub_q": task.n_sub_q, "max_turn": task.max_turn,
         "initial_info": case["initial_info"], "question": case["question"], "options": case["options"],
         "answer_idx": gold, "target": case["answer"],
         "turns": turns,
@@ -766,6 +773,7 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
         "stop_reason": stop, "answer_turn": answer_turn, "doctor_answer": doctor_answer,
         "n_turns": len(turns), "n_selected": len(info), "n_patient_questions": len(all_qa),
         "n_yes": labels.count("yes"), "n_no": labels.count("no"), "n_not_recorded": labels.count("not_recorded"),
+        "n_selected_not_recorded": sum(s["label"] == "not_recorded" for s in selected),   # --include_not_record 로 채택된 수
         # 최종 답 = sub_answer_llm 의 마지막 예상 정답. prediction 은 선택지 글자 (open: 자유 서술 답을 선택지와 맞춘 글자, 없으면 None)
         "prediction": prediction, "prediction_source": "sub_answer", "correct": prediction == gold,
         "prediction_sub_answer": final_answer,                 # sub_answer_llm 이 낸 답 그대로 (close: 글자, open: 자유 서술)

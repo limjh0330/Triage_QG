@@ -182,10 +182,4 @@ target_check_prompt = '''You are a patient suffering from the disease of {item},
 The doctor asks: {question}
 If the doctor asks whether you experience {item} (the same disease, possibly under another name), you must answer 'You guessed it. I have {item}.'. Otherwise you must answer exactly 'No.' and you must not tell the doctor the name of your disease.'''
 
-# ====================================================================== 8. 선택지 글자로 답하기 (--flow medqa 전용)
-# 원본: targeting_prompt_set_FA 를 바탕으로, 진단을 환자에게 되묻는 대신 선택지 글자로 답하게 바꾼 것.
-#       원본처럼 의사 대화 내역 뒤에 붙여 보낸다.
-final_choice_prompt = '''Note that you should now point out the answer to the clinical question: {question}
-The answer is one of the options below:
-{item_list_str}
-You must reply me with the single letter of the option only.'''
+# 8. --flow medqa 의 최종 답은 VoA 와 같은 sub_answer 프롬프트(voa_prompts.py)를 쓴다 → method.final_answer

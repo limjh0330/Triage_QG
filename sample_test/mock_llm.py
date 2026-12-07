@@ -93,10 +93,6 @@ class MockLLM:
                     meta["items"][0] if meta["items"] else "flu")
         return f"Are you experiencing '{pick}'?"
 
-    def _final(self, messages, meta) -> str:
-        gold = self.case["answer_idx"]
-        return gold if gold in meta["letters"] else meta["letters"][0]
-
     def _extract(self, messages, meta) -> str:
         return meta["rsp"]
 

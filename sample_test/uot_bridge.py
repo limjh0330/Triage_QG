@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -80,8 +81,13 @@ class MedQAUoTTask:
         self.size_to_renew = args.size_to_renew
         # 환자 / 의사 초기 정보
         self.answer_type = args.answer_type              # tf: yes/no | mean_tf: yes/no/not_recorded
+        # --include_not_record: medqa 최종 답의 정보에 not_recorded 질문/응답도 넣는다 (Ω 축소에는 쓰지 않음)
+        self.include_not_record = bool(getattr(args, "include_not_record", False))
         self.patient_sources = list(args.patient_sources)
         self.question_in_initial = not args.no_question_in_initial
+        # medqa 흐름의 최종 답 계산 방식 (run_voa_medqa.py --confidence_mode auto 와 같음). 전체 logit 을 읽을 수 있는
+        # 로컬 모델은 logit, 아니면 logprob (거부되면 method.final_answer 가 verbalized 로 바꾼다)
+        self.final_mode = "logit" if hasattr(llm, "class_token_probs") else "logprob"
         # 케이스 상태
         self.root = None
         self.case: Optional[dict] = None
@@ -132,11 +138,50 @@ def with_instruction(messages: List[Dict[str, str]], instruction: str) -> List[D
     return msgs
 
 
+class _PerThreadStdout:
+    """스레드마다 print 가 갈 곳을 따로 정할 수 있는 sys.stdout 대리자 (--n_parallel).
+
+    contextlib.redirect_stdout 은 sys.stdout 을 프로세스 전체에서 바꾸므로 여러 스레드가 동시에 quiet() 에 들어가면
+    출력이 서로 섞이고, 빠져나오는 순서에 따라 메인 로그가 엉뚱한 버퍼로 가기도 한다."""
+
+    def __init__(self, default):
+        self.default = default
+        self.local = threading.local()
+
+    def _out(self):
+        return getattr(self.local, "target", None) or self.default
+
+    def write(self, s):
+        return self._out().write(s)
+
+    def flush(self):
+        self._out().flush()
+
+    def __getattr__(self, name):              # encoding, isatty 등은 원래 stdout 의 것
+        return getattr(self.default, name)
+
+
+def use_per_thread_stdout() -> None:
+    """여러 스레드가 케이스를 동시에 진행하기 전에 한 번 부른다."""
+    if not isinstance(sys.stdout, _PerThreadStdout):
+        sys.stdout = _PerThreadStdout(sys.stdout)
+
+
 @contextlib.contextmanager
 def quiet(task: MedQAUoTTask):
     """원본 코드의 print(노드 생성 로그 등)를 디버그 파일로 돌린다."""
-    with contextlib.redirect_stdout(task.debug_fh if task.debug_fh else io.StringIO()):
-        yield
+    target = task.debug_fh if task.debug_fh else io.StringIO()
+    out = sys.stdout
+    if isinstance(out, _PerThreadStdout):     # 이 스레드의 print 만 돌린다
+        prev = getattr(out.local, "target", None)
+        out.local.target = target
+        try:
+            yield
+        finally:
+            out.local.target = prev
+    else:
+        with contextlib.redirect_stdout(target):
+            yield
 
 
 # ====================================================================== 이름 매칭 / 파싱
@@ -197,17 +242,27 @@ def _yes_no_sections(block: str) -> Tuple[str, str]:
     return "\n".join(yes), "\n".join(no)
 
 
-def parse_generated(rsp: str, items: List[str], n: int) -> List[dict]:
-    """'Question i: ... / YES: ... / NO: ...' 블록 파싱. 한쪽이 비는 질문은 버린다(원본과 동일)."""
-    marks = list(re.finditer(r"(?im)^[\s#*]*Question\s*\d+\s*[:.)]\**\s*", rsp))
-    out, seen = [], set()
+def _question_blocks(rsp: str, numbered: bool = True) -> List[Tuple[str, str, str]]:
+    """'Question i: ... / YES: ... / NO: ...' 블록 → [(질문, YES 부분, NO 부분)]. numbered=False 면 'Question:' 도 받는다."""
+    num = r"\s*\d+" if numbered else r"\s*\d*"
+    marks = list(re.finditer(rf"(?im)^[\s#*]*Question{num}\s*[:.)]\**\s*", rsp))
+    out = []
     for i, m in enumerate(marks):
         block = rsp[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(rsp)]
         lines = block.strip().splitlines()
-        if not lines:
-            continue
-        q = lines[0].strip().strip("*").strip()
-        yes_txt, no_txt = _yes_no_sections("\n".join(lines[1:]))
+        if lines:
+            out.append((lines[0].strip().strip("*").strip(), *_yes_no_sections("\n".join(lines[1:]))))
+    return out
+
+
+def _was_asked(question: str, asked: List[str]) -> bool:
+    return _norm(question) in {_norm(a) for a in asked}
+
+
+def parse_generated(rsp: str, items: List[str], n: int) -> List[dict]:
+    """'Question i: ... / YES: ... / NO: ...' 블록 파싱. 한쪽이 비는 질문은 버린다(원본과 동일)."""
+    out, seen = [], set()
+    for q, yes_txt, no_txt in _question_blocks(rsp):
         yes, no = match_items(yes_txt, items), match_items(no_txt, items)
         if not q or q in seen or not yes or not no:
             continue
@@ -218,29 +273,23 @@ def parse_generated(rsp: str, items: List[str], n: int) -> List[dict]:
     return out
 
 
-def parse_list(rsp: str) -> List[str]:
-    m = re.search(r"\[.*\]", rsp, re.S)
-    vals = None
-    if m:
-        for loader in (json.loads, ast.literal_eval):        # 원본의 eval() 대신 안전한 파서
-            try:
-                vals = loader(m.group(0))
-                break
-            except Exception:                                # noqa: BLE001
-                continue
-    if not isinstance(vals, (list, tuple, set)):
-        vals = [re.sub(r"^\s*(?:\d+[.)]|[-•*])\s*", "", l).strip(" \"'") for l in rsp.splitlines()]
-    out: List[str] = []
-    for v in vals:
-        v = str(v).strip()
-        if v and v not in out:
-            out.append(v)
-    return out
-
-
 # ====================================================================== LLM 함수 4개 (원본 chat_utils 대체)
 def _fmt_items(items: List[str]) -> str:
     return "\n".join(f"- {i}" for i in items)
+
+
+def _asked_str(asked: List[str]) -> str:
+    return "(The question should not be '" + "' or '".join(asked) + "')" if asked else ""
+
+
+def _known_context(task) -> str:
+    known = [task.doctor_info()] + [f"Doctor: {q}\nPatient: {a}" for q, a in task.history]
+    return P.gen_context.format(known="\n".join(known))
+
+
+def _asked_list(task, asked_ques: Optional[list]) -> List[str]:
+    asked = [q for q in (asked_ques or []) if q not in ("self-report", "renew")]
+    return asked + [q for q, _ in task.history if q not in asked]     # 이미 실제로 물어본 질문도 제외
 
 
 def ques_and_cls_given_items(task, items: list, n, asked_ques: list = None, rest=False):
@@ -248,21 +297,18 @@ def ques_and_cls_given_items(task, items: list, n, asked_ques: list = None, rest
     items = list(items)
     if len(items) <= 1 or n <= 0:
         return None
-    asked = [q for q in (asked_ques or []) if q not in ("self-report", "renew")]
-    asked += [q for q, _ in task.history if q not in asked]      # 이미 실제로 물어본 질문도 제외
-    asked_str = "(The question should not be '" + "' or '".join(asked) + "')" if asked else ""
-    known = [task.doctor_info()] + [f"Doctor: {q}\nPatient: {a}" for q, a in task.history]
-    prompt = P.generate_prompt.format(items_str=_fmt_items(items), n=n, asked=asked_str,
-                                      context=P.gen_context.format(known="\n".join(known)))
+    asked = _asked_list(task, asked_ques)
+    prompt = P.generate_prompt.format(items_str=_fmt_items(items), n=n, asked=_asked_str(asked),
+                                      context=_known_context(task))
     for _ in range(PARSE_RETRIES + 1):
         rsp = task.llm.chat([{"role": "user", "content": prompt}], max_tokens=2000, tag="generate",
                             meta={"items": items, "n": n, "asked": asked})
-        ans = [a for a in parse_generated(rsp, items, n) if a["question"] not in asked]
+        ans = [a for a in parse_generated(rsp, items, n) if not _was_asked(a["question"], asked)]
         if not ans and rsp.strip():           # 원본 format_rsp: 형식에 맞게 다시 쓰게 한 뒤 재파싱
             rsp2 = task.llm.chat([{"role": "user", "content": prompt}, {"role": "assistant", "content": rsp},
                                   {"role": "user", "content": P.format_generated_prompt.format(rsp=rsp)}],
                                  max_tokens=2000, tag="format", meta={"rsp": rsp})
-            ans = [a for a in parse_generated(rsp2, items, n) if a["question"] not in asked]
+            ans = [a for a in parse_generated(rsp2, items, n) if not _was_asked(a["question"], asked)]
         if ans:
             return ans
     task.notes.append("generate: 파싱 가능한 질문을 얻지 못함")
@@ -362,19 +408,32 @@ def reward_table(node, selected) -> List[dict]:
 
 
 def tiebreak_question(task: MedQAUoTTask, node):
-    """후보가 2개 남았을 때 두 후보를 가르는 질문 1개를 만든다. 반환: (yes 노드 또는 None, reward 표).
+    """후보가 2개 남았을 때 두 후보를 가르는 질문을 고른다. 반환: (yes 노드 또는 None, reward 표).
 
-    원본은 후보가 2개 이하면(is_terminal) 트리를 더 만들지 않으므로, 같은 생성 프롬프트로 질문 1개만 받아
-    (yes, no) 노드 쌍을 현재 노드 아래에 직접 붙인다. 비교할 다른 후보가 없으므로 reward 로 고르지는 않는다."""
+    원본 UoT 의 생성·선택만 쓴다. 원본은 후보가 2개 이하면(is_terminal) find_children 이 트리를 만들지 않아
+    select() 가 None 이 되므로, select() 의 첫 층과 같은 일을 여기서 한다:
+      생성 : ques_and_cls_given_items(Ω, K=n_potential_actions)  (원본 _create_children_nodes 와 같은 호출)
+      선택 : 현재 노드의 후보 노드 중 UoTNode.reward 최대       (원본 select 의 max(candidates, key=reward))
+    후보 2개에서는 자식이 모두 terminal 이고, parse_generated 가 YES/NO 둘 다 찬 질문만 남기므로 가능한 분할
+    (1/1, 2/1, 2/2)의 reward 가 모두 1.0 이다. 그래서 사실상 처음 생성된 질문이 뽑힌다."""
+    asked = [q for q, _ in task.history]
+
+    def open_candidates():                     # find_children_sep() 은 terminal 노드에서 None 이라 children 을 직접 본다
+        return [c for pair in node.children for c in pair if not _was_asked(c.question, asked)]
+
     with quiet(task):
-        ans = ques_and_cls_given_items(task, node.items, 1, [q for q, _ in task.history])
-        if not ans:
+        if not open_candidates():
+            for a in ques_and_cls_given_items(task, node.items, task.n_potential_actions, asked) or []:
+                node.children.append((U.UoTNode(a["question"], True, a["items_yes"], parent=node,
+                                                model=task.guesser_model),
+                                      U.UoTNode(a["question"], False, a["items_no"], parent=node,
+                                                model=task.guesser_model)))
+        cands = open_candidates()
+        if not cands:
             return None, []
-        a = ans[0]
-        y = U.UoTNode(a["question"], True, a["items_yes"], parent=node, model=task.guesser_model)
-        n = U.UoTNode(a["question"], False, a["items_no"], parent=node, model=task.guesser_model)
-        node.children.append((y, n))
-        table = [r for r in reward_table(node, y) if r["selected"]]
+        best = max(cands, key=lambda c: c.reward)
+        y = next(pair[0] for pair in node.children if pair[0].question == best.question)
+        table = [r for r in reward_table(node, y) if not _was_asked(r["question"], asked)]
     return y, table
 
 

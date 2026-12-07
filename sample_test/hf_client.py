@@ -14,10 +14,19 @@ C-IP 의 확률 계산 (공식 코드 ``compute_posteriors`` / ``get_class_probs
   잘라 내는 것(Llama ``<|eot_id|>``, Qwen ``<|im_end|>\\n``, Phi-3-small ``<|end|>\\n<|endoftext|>``)과 같은 결과다.
 
 세 역할(doctor / patient / sub_answer)이 같은 모델 id 를 쓰면 모델은 한 번만 올리고 공유한다 (C-IP 와 같음).
+
+배치 생성 (``HFModel.enable_batching``)
+  여러 스레드가 동시에 ``HFChatClient.chat()`` 을 부르면 그 요청들을 모아 왼쪽 패딩한 배치 하나로 ``generate`` 한다.
+  Phi-3-small 처럼 원격 코드의 Python·커널 실행 비용이 큰 모델은 디코딩 한 스텝의 시간이 배치 크기와 거의 무관해서
+  (RTX PRO 4500 실측: bs=1 70ms, bs=4 73ms) 동시에 진행하는 케이스 수만큼 처리량이 늘어난다.
+  배치 연산은 bs=1 과 부동소수점 누적 순서가 달라 greedy 출력이 bs=1 과 자주 갈린다 (실측: 프롬프트 8개 중 5개).
 """
 from __future__ import annotations
 
+import json
 import os
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from llm_client import BudgetExceeded
@@ -89,6 +98,8 @@ class HFModel:
         self.device = None
         self._class_ids: Dict[Tuple[str, str], int] = {}
         self._stop_ids: Optional[set] = None
+        self._lock = threading.RLock()        # 모델·토크나이저를 한 번에 한 스레드만 쓰도록
+        self.batcher: Optional["_Batcher"] = None
         if model is not None:
             self.device = str(next(model.parameters()).device)
 
@@ -119,6 +130,7 @@ class HFModel:
         if self.attn_implementation:
             kw["attn_implementation"] = self.attn_implementation
         try:
+            import transformers
             from packaging.version import Version 
             dtype_kwargs = (
                 {"dtype": dtype}
@@ -198,29 +210,70 @@ class HFModel:
         temperature > 0 이면 그 온도로 표본 추출(C-IP: do_sample=True, temperature=0.7), 아니면 greedy.
         logit 은 온도·반복 벌점 등을 적용하기 전의 원래 값이다 (C-IP 가 쓰는 ``output_logits`` 와 같음)."""
         import torch
-        inputs = self._inputs(self.render(messages, prefill))
-        n_prompt = inputs["input_ids"].shape[1]
+        with self._lock:
+            inputs = self._inputs(self.render(messages, prefill))
+            n_prompt = inputs["input_ids"].shape[1]
+            kw = self._gen_kwargs(max_new_tokens, temperature)
+            if want_logits:
+                kw.update(output_logits=True, return_dict_in_generate=True)
+            with torch.no_grad():
+                out = self.model.generate(**inputs, **kw)
+            seq = out.sequences[0] if want_logits else out[0]
+            new_ids = seq[n_prompt:].tolist()
+            logits = [step[0].float().cpu() for step in out.logits] if want_logits else None
+        return new_ids, logits, n_prompt
+
+    def _gen_kwargs(self, max_new_tokens: int, temperature: Optional[float]) -> Dict[str, Any]:
         kw: Dict[str, Any] = {"max_new_tokens": int(max_new_tokens), "pad_token_id": self.tokenizer.pad_token_id}
         if temperature and temperature > 0:
             kw.update(do_sample=True, temperature=float(temperature))
         else:
             kw.update(do_sample=False, temperature=None, top_p=None, top_k=None)
-        if want_logits:
-            kw.update(output_logits=True, return_dict_in_generate=True)
-        with torch.no_grad():
-            out = self.model.generate(**inputs, **kw)
-        seq = out.sequences[0] if want_logits else out[0]
-        new_ids = seq[n_prompt:].tolist()
-        logits = [step[0].float().cpu() for step in out.logits] if want_logits else None
-        return new_ids, logits, n_prompt
+        return kw
+
+    def generate_batch(self, requests: Sequence[Tuple[List[Dict[str, str]], int]],
+                       temperature: Optional[float]) -> List[Tuple[List[int], int]]:
+        """여러 요청을 왼쪽 패딩한 배치 하나로 생성. requests = [(messages, max_new_tokens), ...].
+
+        반환: 요청마다 (새로 생성한 토큰 id 목록, 프롬프트 토큰 수). 토큰 목록은 그 요청의 max_new_tokens 로 자르며,
+        턴 종료 토큰 뒤는 패딩이므로 ``HFChatClient._content_ids`` 처럼 첫 종료 토큰에서 끊어 쓴다."""
+        import torch
+        if len(requests) == 1:
+            msgs, mx = requests[0]
+            new_ids, _, n_prompt = self.generate(msgs, mx, temperature)
+            return [(new_ids, n_prompt)]
+        with self._lock:
+            encs = [self._encode_text(self.render(msgs)) for msgs, _ in requests]
+            limits = [int(mx) for _, mx in requests]
+            width = max(map(len, encs))
+            pad = self.tokenizer.pad_token_id
+            ids = torch.tensor([[pad] * (width - len(e)) + e for e in encs], dtype=torch.long, device=self.device)
+            mask = torch.tensor([[0] * (width - len(e)) + [1] * len(e) for e in encs], dtype=torch.long,
+                                device=self.device)
+            kw = self._gen_kwargs(max(limits), temperature)
+            if len(set(limits)) > 1:      # 자기 상한에 닿은 행은 끝난 것으로 표시 (모든 행이 끝나면 배치가 끝남)
+                from transformers import StoppingCriteriaList
+                kw["stopping_criteria"] = StoppingCriteriaList([_row_max_new_tokens(width, limits, self.device)])
+            with torch.no_grad():
+                out = self.model.generate(input_ids=ids, attention_mask=mask, **kw)
+            rows = out[:, width:].tolist()
+        return [(row[:lim], len(e)) for row, lim, e in zip(rows, limits, encs)]
+
+    def enable_batching(self, max_batch: int, gather_timeout: Optional[float] = None) -> "_Batcher":
+        """``HFChatClient.chat()`` 요청을 모아 최대 max_batch 개씩 배치로 생성하도록 한다 (스레드 여러 개에서 호출할 때).
+        케이스를 진행하는 스레드는 ``register_worker()`` / ``unregister_worker()`` 로 알려야 한다."""
+        if self.batcher is None:
+            self.batcher = _Batcher(self, max_batch, gather_timeout)
+        return self.batcher
 
     def next_token_logits(self, messages: List[Dict[str, str]], prefill: Optional[str] = None):
         """프롬프트 바로 다음 토큰의 전체 어휘 logit (1차원 float32, cpu) 과 프롬프트 토큰 수."""
         import torch
-        inputs = self._inputs(self.render(messages, prefill))
-        with torch.no_grad():
-            out = self.model(**inputs)
-        return out.logits[0, -1].float().cpu(), inputs["input_ids"].shape[1]
+        with self._lock:
+            inputs = self._inputs(self.render(messages, prefill))
+            with torch.no_grad():
+                out = self.model(**inputs)
+            return out.logits[0, -1].float().cpu(), inputs["input_ids"].shape[1]
 
     def class_token_id(self, prefill: str, name: str) -> int:
         """클래스 이름의 첫 토큰 id (C-IP: 이름이 여러 토큰이면 첫 토큰).
@@ -242,6 +295,153 @@ class HFModel:
         return self._class_ids[key]
 
 
+def _row_max_new_tokens(prompt_width: int, limits: Sequence[int], device):
+    """행마다 다른 max_new_tokens 를 적용하는 StoppingCriteria (transformers 4.39+ 는 행별 bool 텐서를 받는다)."""
+    import torch
+    from transformers import StoppingCriteria
+
+    class RowMaxNewTokens(StoppingCriteria):
+        def __init__(self):
+            self.limits = torch.tensor(list(limits), dtype=torch.long, device=device)
+
+        def __call__(self, input_ids, scores, **kwargs):
+            return (input_ids.shape[-1] - prompt_width) >= self.limits
+
+    return RowMaxNewTokens()
+
+
+# 배치 생성기들이 함께 쓰는 상태. 작업 스레드(케이스를 진행하는 스레드)는 register_worker / unregister_worker 로
+# 알리고, 생성기는 등록된 스레드가 모두 어떤 생성기에서 응답을 기다리게 될 때까지 요청을 모은다 (lockstep).
+_COORD = threading.Condition()
+_WORKERS = {"active": 0}
+_BATCHERS: List["_Batcher"] = []
+
+
+def register_worker() -> None:
+    with _COORD:
+        _WORKERS["active"] += 1
+
+
+def unregister_worker() -> None:
+    with _COORD:
+        _WORKERS["active"] -= 1
+        _COORD.notify_all()
+
+
+def _n_waiting() -> int:
+    return sum(len(b._pending) + b._inflight for b in _BATCHERS)
+
+
+class _Request:
+    __slots__ = ("messages", "max_new_tokens", "temperature", "order", "done", "result", "error")
+
+    def __init__(self, messages, max_new_tokens, temperature):
+        self.messages, self.max_new_tokens, self.temperature = messages, int(max_new_tokens), temperature
+        self.order = threading.current_thread().name          # 배치 안의 행 순서를 실행마다 같게
+        self.done = threading.Event()
+        self.result: Optional[Tuple[str, int, int]] = None
+        self.error: Optional[BaseException] = None
+
+
+class _Batcher:
+    """여러 스레드의 ``chat()`` 요청을 모아 ``HFModel.generate_batch`` 로 한 번에 생성하는 작업 스레드.
+
+    요청이 들어오면 등록된 작업 스레드가 모두 응답을 기다리는 상태가 될 때까지 (또는 max_batch 개가 찰 때까지) 모은다.
+    gather_timeout 이 None 이면 시간 제한 없이 기다리므로, 케이스를 스레드에 고정 배정하면 배치 구성이 실행마다 같다.
+    토크나이저는 이 스레드에서만 쓴다 (fast tokenizer 는 여러 스레드가 동시에 쓰면 오류가 난다)."""
+
+    def __init__(self, model: HFModel, max_batch: int, gather_timeout: Optional[float] = None):
+        self.model = model
+        self.max_batch = max(1, int(max_batch))
+        self.gather_timeout = gather_timeout
+        self._pending: List[_Request] = []
+        self._inflight = 0
+        self._thread: Optional[threading.Thread] = None
+        self.batch_sizes: List[int] = []
+        self.busy_sec = 0.0
+        with _COORD:
+            _BATCHERS.append(self)
+
+    def stats(self) -> Dict[str, Any]:
+        n = len(self.batch_sizes)
+        return {"batches": n, "requests": sum(self.batch_sizes),
+                "mean_batch_size": round(sum(self.batch_sizes) / n, 2) if n else 0,
+                "max_batch_size": max(self.batch_sizes, default=0), "generate_sec": round(self.busy_sec, 1)}
+
+    def submit(self, messages, max_new_tokens: int, temperature: Optional[float]) -> Tuple[str, int, int]:
+        """반환: (응답 텍스트, 프롬프트 토큰 수, 생성 토큰 수)."""
+        req = _Request(messages, max_new_tokens, temperature)
+        with _COORD:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._loop, name="hf-batcher", daemon=True)
+                self._thread.start()
+            self._pending.append(req)
+            _COORD.notify_all()
+        req.done.wait()
+        if req.error is not None:
+            raise req.error
+        return req.result
+
+    def _take(self) -> List[_Request]:
+        with _COORD:
+            while not self._pending:
+                _COORD.wait()
+            deadline = None if self.gather_timeout is None else time.monotonic() + self.gather_timeout
+            while len(self._pending) < self.max_batch and _n_waiting() < _WORKERS["active"]:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    break
+                _COORD.wait(left)
+            temp = self._pending[0].temperature                 # 온도가 같은 요청끼리만 묶는다
+            batch = sorted((r for r in self._pending if r.temperature == temp), key=lambda r: r.order)
+            batch = batch[: self.max_batch]
+            for r in batch:
+                self._pending.remove(r)
+            self._inflight = len(batch)
+        return batch
+
+    def _run(self, batch: List[_Request]) -> None:
+        import torch
+        m = self.model
+        try:
+            outs = m.generate_batch([(r.messages, r.max_new_tokens) for r in batch], batch[0].temperature)
+        except torch.cuda.OutOfMemoryError:
+            if len(batch) == 1:
+                raise
+            torch.cuda.empty_cache()                            # 메모리가 모자라면 반씩 나눠 다시
+            half = len(batch) // 2
+            self._run(batch[:half])
+            self._run(batch[half:])
+            return
+        stop = m.stop_ids()
+        for r, (new_ids, n_prompt) in zip(batch, outs):
+            content: List[int] = []
+            for tid in new_ids:
+                if tid in stop:
+                    break
+                content.append(tid)
+            n_new = min(len(content) + 1, len(new_ids))          # 종료 토큰까지 (bs=1 과 같은 집계)
+            r.result = (m.tokenizer.decode(content, skip_special_tokens=True), n_prompt, n_new)
+
+    def _loop(self) -> None:
+        while True:
+            batch = self._take()
+            t = time.time()
+            try:
+                self._run(batch)
+            except BaseException as exc:                        # noqa: BLE001  요청한 스레드에서 다시 raise
+                for r in batch:
+                    if r.result is None:
+                        r.error = exc
+            self.batch_sizes.append(len(batch))
+            self.busy_sec += time.time() - t
+            with _COORD:
+                self._inflight = 0
+                _COORD.notify_all()
+            for r in batch:
+                r.done.set()
+
+
 _SHARED: Dict[tuple, HFModel] = {}
 
 
@@ -259,20 +459,31 @@ class HFChatClient:
 
     backend = "hf"
 
-    def __init__(self, shared: HFModel, temperature: Optional[float] = 0.0, max_calls_per_case: int = 0):
+    def __init__(self, shared: HFModel, temperature: Optional[float] = 0.0, max_calls_per_case: int = 0,
+                 cache_greedy: bool = False):
+        """cache_greedy: greedy(temperature 0) 호출에서 케이스 안의 같은 요청(메시지·max_tokens)은 다시 생성하지 않고
+        처음 응답을 돌려준다. greedy 디코딩은 같은 입력에 같은 출력을 내므로 결과는 같고, 파싱 실패 후 같은 프롬프트로
+        다시 묻는 재시도 같은 중복 생성만 없어진다. 호출 수·토큰 집계는 실제로 생성한 것처럼 그대로 센다."""
         self.shared = shared
         self.model = shared.name                  # LLMClient.model 과 같은 자리 (모델 이름)
         self.temperature = temperature
         self.max_calls_per_case = max_calls_per_case
+        self.cache_greedy = cache_greedy
+        self._cache: Dict[Tuple[str, int], Tuple[str, int, int]] = {}
         self.n_calls = self.prompt_tokens = self.completion_tokens = 0
         self.case_calls = 0
+        self.cache_hits = 0
 
     def start_case(self) -> None:
         self.case_calls = 0
+        self._cache.clear()
 
     def stats(self) -> Dict[str, int]:
-        return {"calls": self.n_calls, "prompt_tokens": self.prompt_tokens,
-                "completion_tokens": self.completion_tokens}
+        out = {"calls": self.n_calls, "prompt_tokens": self.prompt_tokens,
+               "completion_tokens": self.completion_tokens}
+        if self.cache_greedy:
+            out["cache_hits"] = self.cache_hits
+        return out
 
     def _count(self, n_prompt: int, n_new: int) -> None:
         self.n_calls += 1
@@ -300,9 +511,24 @@ class HFChatClient:
         self._check_budget()
         m = self.shared.load()
         temp = self.temperature if temperature is None else temperature
-        new_ids, _, n_prompt = m.generate(messages, max_tokens or 512, temp)
-        self._count(n_prompt, len(new_ids))
-        return m.tokenizer.decode(self._content_ids(new_ids), skip_special_tokens=True)
+        max_new = max_tokens or 512
+        key = None
+        if self.cache_greedy and not (temp and temp > 0):
+            key = (json.dumps(messages, ensure_ascii=False, sort_keys=True), int(max_new))
+            hit = self._cache.get(key)
+            if hit is not None:
+                self.cache_hits += 1
+                self._count(hit[1], hit[2])
+                return hit[0]
+        if m.batcher is not None:                 # 다른 스레드의 요청과 묶어 배치로 생성
+            text, n_prompt, n_new = m.batcher.submit(messages, max_new, temp)
+        else:
+            new_ids, _, n_prompt = m.generate(messages, max_new, temp)
+            text, n_new = m.tokenizer.decode(self._content_ids(new_ids), skip_special_tokens=True), len(new_ids)
+        self._count(n_prompt, n_new)
+        if key is not None:
+            self._cache[key] = (text, n_prompt, n_new)
+        return text
 
     def chat_logprobs(self, messages: List[Dict[str, str]], max_tokens: int = 16, top_logprobs: int = 20,
                       temperature: Optional[float] = None, tag: str = "", meta: Optional[dict] = None):

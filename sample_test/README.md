@@ -77,9 +77,18 @@ get_guesser_response()
 
 ### `medqa` — 끝까지 UoT 로 질문하고 선택지 글자로 한 번 답한다
 
-- 매 턴 원본 `select()` 로 질문을 고르고, 후보가 2개면 tiebreak 질문을 묻는다. Ω 가 1개가 되거나 `max_turn` 에 닿으면 멈춘다.
-- 최종 답: `options` 는 Ω 가 1개면 그 선택지(`uot_single`), 아니면 남은 Ω 안에서 LLM 이 글자로 선택(`llm_within_omega`). `open` 은 대화만 보고 전체 선택지에서 선택.
-- 지표: `accuracy`, `accuracy_dialogue_only`(대화만 보고 전체 선택지에서 고른 답), `mean_questions`, `omega_single_rate`.
+- Ω 가 1개가 되거나 `max_turn` 에 닿을 때까지 질문한다. 질문 생성·선택은 원본 UoT 의 것만 쓴다 (`generate_prompt` 로 생성, `UoTNode.reward` 최대로 선택).
+  - 후보 3개 이상: 원본 `select()` (이미 물어본 질문은 후보에서 빼고 reward 최대).
+  - 후보 2개: `tiebreak_question`. 원본은 후보 2개 이하면 `is_terminal` 이라 `select()` 가 트리를 만들지 않으므로, `select()` 의 첫 층과 같은 일(질문 K개 생성 → reward 최대 선택)을 직접 한다. 후보 2개에서는 가능한 분할의 reward 가 모두 1.0 이라 사실상 처음 생성된 질문이 뽑힌다.
+  - 응답이 `not_recorded` 이거나 분류로 후보가 안 줄면 다음 턴에 다른 질문을 만든다.
+  - `stop_reason`: `omega_single`(Ω 1개) / `max_turn` / `omega_two`(후보 2개에서 쓸 수 있는 질문을 생성하지 못함, 또는 `--no_tiebreak`) / `no_question`(후보 3개 이상에서 `select()` 가 질문을 못 냄) / `omega_empty`.
+- 최종 답 (`method.final_answer`):
+  - `options`: Ω 가 1개면 그 선택지(`uot_single`). 2개 이상 남았으면(`max_turn` 도달, `omega_two`, `no_question`) VoA 최종 답과 같은 방식으로 지금까지의 대화를 보고 **Ω 안에서** 하나를 고른다(`llm_within_omega`).
+  - `open`: 대화만 보고 전체 선택지에서 고른다(`llm_all_options`).
+  - VoA 와 같은 점: `voa_method.answer_confidence` 를 그대로 부른다. 정보 = context[0] + 질문/응답 (기록에 없다는 응답의 질문은 뺀다. `--include_not_record` 를 주면 VoA 와 같이 그 응답도 넣는다. `mean_tf` 에서만 의미가 있고, Ω 축소에는 쓰지 않는다). 선택지별 확률에서 가장 큰 글자를 고른다. 확률 계산은 `run_voa_medqa.py --confidence_mode auto` 와 같다: 로컬 모델은 `logit`(C-IP 방식), API 모델은 `logprob`(top_logprobs 5), logprobs 를 거부하면 `verbalized`. 확률을 읽지 못하면 균등 분포 → 첫 글자.
+  - 다른 점: 고르는 범위를 Ω 에 든 선택지로 좁힌다 (프롬프트에도 그 선택지만 보인다). 모델은 의사 모델(`--model`)을 쓴다.
+- 지표: `accuracy`, `accuracy_dialogue_only`(같은 방식으로 대화만 보고 전체 선택지에서 고른 답), `mean_questions`, `omega_single_rate`, `within_omega_accuracy`(Ω 안에서 고른 케이스의 정답률), `stop_reasons`, `prediction_sources`.
+- `dialogues.jsonl` 추가 필드: `final_answer_mode`, `final_probs`(고른 범위 안의 선택지별 확률, `uot_single` 이면 null), `dialogue_only_probs`.
 
 두 흐름 공통 지표: `mean_uot_questions`, `mean_tiebreak_questions`, `mean_yes`, `mean_no`, `mean_not_recorded`, `gold_in_omega_final_rate`.
 
@@ -104,6 +113,34 @@ get_guesser_response()
 - `summary.json` : 지표, LLM 호출·토큰 수, 인자
 - `uot_debug.log` : 원본 코드가 찍는 노드 생성 로그, 오류 traceback
 
+## 로컬 모델 실행 속도 (`--n_parallel`)
+
+Phi-3-small(Hugging Face 원격 코드)은 디코딩 한 스텝이 약 70ms(≈14 tok/s)다. 그중 GPU 가 실제로 일하는 시간은 약 25ms이고
+나머지는 모델 코드의 Python·커널 실행 비용이라, 스텝 시간이 배치 크기와 거의 무관하다 (RTX PRO 4500 실측: bs=1 70ms, bs=4 73ms).
+UoT 는 LLM 을 한 번에 하나씩 순서대로 부르므로 이 비용을 호출마다 그대로 낸다. 시간의 대부분(실측 87%)은 질문 생성(`generate`, 호출당 약 200토큰, 13초)이다.
+
+- **`--n_parallel N`**: 케이스 N 개를 스레드로 동시에 진행하고, 로컬 모델은 그 생성 요청들을 왼쪽 패딩한 배치 하나로 디코딩한다.
+  케이스 i 는 스레드 i % N 이 맡고, 등록된 스레드가 모두 요청을 낼 때까지 모아서 묶으므로 배치 구성이 실행마다 같다.
+  결과 파일의 순서와 형식은 `--n_parallel 1` 과 같다. 다만 배치 연산은 bs=1 과 부동소수점 누적 순서가 달라 greedy 출력이
+  `--n_parallel 1` 과 같지는 않다 (실측: 같은 프롬프트 8개 중 3개만 bs=1 과 같은 출력). 한 실험 안에서는 같은 N 을 쓴다.
+  `summary.json` 의 `hf_batching` 에 배치 수와 평균 배치 크기가 남는다. `run_shell.sh` 에서는 `-j N` (또는 `UOT_PARALLEL=N`).
+
+  | medqa_dev 앞 8건, Phi-3-small, `--max_turn 10` | LLM 시간 | |
+  |---|---|---|
+  | 캐시 없음, 순차 (이전 동작) | 1914초 | 1.0× |
+  | 캐시, `--n_parallel 1` | 약 791초 | 2.4× (출력 동일) |
+  | 캐시, `--n_parallel 4` | 434초 | 4.4× |
+  | 캐시, `--n_parallel 8` | 373초 | 5.1× |
+
+  8건을 8개 스레드에 하나씩 나눈 측정이라 끝나는 시점이 제각각이다 (평균 배치 크기 4.8). 케이스가 많으면 배치가 더 차서
+  이보다 빨라질 것으로 보지만 측정하지는 않았다. `--n_parallel 8` 을 같은 `PYTHONHASHSEED` 로 다시 돌리면 8건 모두 같은 결과가 나왔다.
+- **greedy 응답 캐시** (로컬 모델, 항상 켜짐): temperature 0 에서는 같은 프롬프트가 같은 출력을 내므로, 케이스 안에서 같은 요청은
+  다시 생성하지 않고 첫 응답을 쓴다. 파싱에 실패하면 같은 프롬프트로 다시 묻는 재시도(`uot_bridge.PARSE_RETRIES`)가 대표적인 중복이다
+  (Phi-3-small 로 medqa_dev 349건을 돌렸을 때 30% 의 케이스에서 발생). 결과는 바뀌지 않고, 적중 수는 `summary.json` 의 `llm.cache_hits` 에 남는다.
+  호출 수·토큰 집계는 실제로 생성한 것처럼 센다.
+- **재현성**: 원본 `UoTNode._create_children_nodes` 가 `list(set(items))` 로 후보 순서를 정해서, 프로세스마다 문자열 해시 seed 가
+  달라지면 질문 생성 프롬프트의 후보 순서도 달라진다. 같은 결과를 다시 얻으려면 `PYTHONHASHSEED=0` 처럼 고정해서 실행한다.
+
 ## 원본 실행과 다르게 한 부분
 
 - **LLM 입출력 층**: 원본 `chat_utils.py` 의 4개 함수를 `uot_bridge.py` 의 같은 이름 함수로 교체했다. 원본은 gpt-3.5/4 전용이고 형식이 어긋나면 무한 재시도하며 `eval()` 을 쓴다.
@@ -111,7 +148,7 @@ get_guesser_response()
 - **질문 생성에 대화 내역 포함** (논문 Prompt_gen(h, Ω) 과 같음). 원본 코드는 후보 목록만 넣는다.
 - **응답 반영 위치**: 원본 `converse()` 는 자유 응답을 '선택된 후보 노드의 items' 에 대해 분류한다. 여기서는 현재 노드의 Ω 전체에 대해 분류한다.
 - **환자와 정답 확인의 분리**: 원본 환자는 병명을 알고 답한다. 여기서는 기록만 보는 환자와, 진단 질문의 정답 여부만 확인하는 호출을 나눴다.
-- **후보 2개일 때 tiebreak 질문** (위 설명).
+- **후보 2개일 때 tiebreak 질문** (위 설명). 생성과 선택은 원본 함수(`ques_and_cls_given_items`, `UoTNode.reward`)를 그대로 쓴다.
 - 분류에서 언급되지 않은 후보는 유지하고, 응답 하나로 후보가 전부 제외되면 그 응답은 무시한다. `select()` 가 이미 물어본 질문을 고르면 쓰지 않는다.
 
 ## 프롬프트 (`medqa_prompts.py`)
@@ -120,7 +157,7 @@ get_guesser_response()
 |---|---|---|
 | `doctor_info` | `{repo}` (self-report) | context[0], question → 의사 초기 정보 블록 |
 | `guesser_prologue` | `guesser_prologue_FA` | 초기 정보 → 의사 대화 내역의 첫 메시지 |
-| `generate_prompt` (+`gen_context`) | `generate_prompt` | 후보 Ω, 아는 정보, 제외 질문 → 질문 K개와 각 질문의 YES/NO 후보 (tiebreak 은 K=1) |
+| `generate_prompt` (+`gen_context`) | `generate_prompt` | 후보 Ω, 아는 정보, 제외 질문 → 질문 K개와 각 질문의 YES/NO 후보 (tiebreak 도 K=n_potential_actions) |
 | `format_generated_prompt` | 같은 이름 (general.py) | 형식이 틀린 생성 응답 → 형식에 맞춘 응답 |
 | `classify_prompt` + `self_repo_prompt` | 같은 이름 | 후보 Ω, 초기 정보 → 시작 Ω (YES) |
 | `classify_prompt` + `free_answer_prompt` | 같은 이름 | 후보 Ω, (질문, 환자 응답) → 줄어든 Ω (YES) |
@@ -130,7 +167,7 @@ get_guesser_response()
 | `targeting_prompt_set` | `targeting_prompt_set_FA` | 의사 대화 내역 + 남은 후보 → 진단을 직접 묻는 질문 |
 | `extract_q_prompt` | 같은 이름 (general.py) | 긴 응답 → 질문만 |
 | `target_check_prompt` | `simulator_prologue` 의 마지막 문장 | 정답 진단, 진단 질문 → `You guessed it. I have X.` / `No.` |
-| `final_choice_prompt` | `targeting_prompt_set_FA` 기반 | 의사 대화 내역, 문제, 선택지 → 선택지 글자 (`--flow medqa`) |
+| (`voa_prompts.py`) `sub_answer_prompt` / `cip_predictor_*` | 없음 (VoA 와 공유) | 초기 정보, 질문/응답, 문제, Ω 선택지 → 선택지별 확률 (`--flow medqa` 최종 답) |
 
 ## 파일
 
@@ -147,7 +184,7 @@ get_guesser_response()
 | `voa_method.py` | Value_of_answer 흐름 (질문 생성, 환자 응답, 정답 확신도, 채택·이월, 최종 답) |
 | `voa_prompts.py` | Value_of_answer 의 doctor_llm / sub_answer_llm 프롬프트 |
 | `check_logprobs.py` | sub_answer_llm 모델이 logprobs 요청에 무엇을 돌려주는지 확인하는 진단 스크립트 |
-| `hf_client.py` | 로컬 transformers 모델 호출기 (`chat`, `chat_logprobs`, C-IP 방식 확률 `class_token_probs`) |
+| `hf_client.py` | 로컬 transformers 모델 호출기 (`chat`, `chat_logprobs`, C-IP 방식 확률 `class_token_probs`, 여러 스레드의 `chat` 을 묶는 배치 생성) |
 | `check_local_probs.py` | 로컬 모델에서 C-IP 방식 확률(프롬프트, 선택지 토큰 id, 확률)이 의도대로 나오는지 보는 진단 스크립트 |
 | `requirements-local.txt` | 로컬 모델용 패키지 (torch, transformers, accelerate, tiktoken) |
 
@@ -190,17 +227,18 @@ python run_voa_medqa.py --model llama-3.1-8b     # 로컬 모델 (아래 "로컬
 2. 매 턴 doctor_llm 이 지금까지의 정보를 보고, 판단하기 충분하면 `ANSWER: ...` 로 답하고 끝낸다. 아니면 새 질문을 `n_sub_q - (이월된 answered_q 수)` 개 만든다.
 3. 새 질문마다 patient_llm 의 응답을 받는다 (`t_qa`). 환자 프롬프트와 라벨 규칙은 `run_uot_medqa.py` 와 같다.
    - `yes` / `no` → 환자 기록에 정보가 있어 답한 질문. 후보가 된다.
-   - `not_recorded` → `no_recorded` 목록에 넣고, 다음 질문 생성 때 doctor_llm 에게 "기록에 없어 답을 못 받은 질문"으로 알려 다시 묻지 않게 한다. 후보가 되지 않고 이월되지도 않는다.
-4. 후보(이월된 answered_q + 이번 턴의 yes/no 질문)마다 sub_answer_llm 으로 정답 확신도를 구한다.
+   - `not_recorded` → `no_recorded` 목록에 넣고, 다음 질문 생성 때 doctor_llm 에게 "기록에 없어 답을 못 받은 질문"으로 알려 다시 묻지 않게 한다. 기본은 후보가 되지 않고 이월되지도 않는다.
+     `--include_not_record`(`--include-not-record`)를 주면 **그 턴에 한해 후보가 된다.** 응답 `No, that is not in my record.` 를 그대로 붙여 확신도 변화를 비교하고, 채택되면 정보에 들어가 이후 예상 정답과 최종 답 계산에 쓰인다. 채택되지 않으면 버린다 (이월하지 않음).
+4. 후보(이월된 answered_q + 이번 턴의 yes/no 질문 [+ `--include_not_record` 이면 이번 턴의 not_recorded 질문])마다 sub_answer_llm 으로 정답 확신도를 구한다.
    - `t_before_confidence` : 지금까지 채택된 정보만 있을 때의 확신도 (t-1 시점)
    - `t_after_confidence` : 그 질문/응답 하나를 더했을 때의 확신도 (t 시점)
    - `delta_of_confidence = t_after_confidence - t_before_confidence` 가 **최대인 질문을 채택**해 정보에 더한다. 동률이면 먼저 나온 후보(이월된 것 먼저).
    - close 의 기본 지표 `switch_margin` 은 예상 정답이 t-1 시점과 달라진 후보에 대해 delta 를 다르게 계산한다 (아래 "정답 확신도").
-5. 채택되지 않은 후보는 `answered_q` 로 남아 다음 턴에 늘어난 정보를 기준으로 다시 비교된다. **`answered_q` 에는 환자 기록에 정보가 있어 답을 받은 질문(yes/no)만 들어간다.** doctor_llm 에게는 중복 질문을 막기 위해 질문 문장만 보여 주고 응답은 보여 주지 않는다.
+5. 채택되지 않은 후보는 `answered_q` 로 남아 다음 턴에 늘어난 정보를 기준으로 다시 비교된다. **`answered_q` 에는 환자 기록에 정보가 있어 답을 받은 질문(yes/no)만 들어간다** (`--include_not_record` 에서도 같다). doctor_llm 에게는 중복 질문을 막기 위해 질문 문장만 보여 주고 응답은 보여 주지 않는다.
 6. doctor_llm 이 `ANSWER: ...` 로 충분하다고 하거나 `max_turn` 에 닿으면 멈춘다. **최종 답은 마지막 정보에서 sub_answer_llm 이 낸 예상 정답이다.** doctor_llm 은 언제 멈출지만 정하고, doctor_llm 이 `ANSWER` 뒤에 쓴 답은 비교용으로만 기록한다 (`doctor_answer`, `doctor_agrees`). open 에서는 sub_answer_llm 의 자유 서술 답이 선택지 이름과 그대로 맞지 않을 때만 같은 뜻의 선택지를 묻는 호출(`answer_match_prompt`, 환자 정보 없음)로 글자를 정해 채점한다.
 
-한 턴에 새 질문이 모두 `not_recorded` 이고 이월된 질문도 없으면 채택 없이 그 턴을 쓴다. `--min_turn N` 을 주면 질문을 N개 채택하기 전에는 doctor_llm 의 조기 답변을 허용하지 않는다.
-`--answer_type tf` 에서는 환자가 기록에 없는 내용에도 `No.` 로 답해 구분할 수 없으므로 모든 질문이 후보가 된다. "기록에 정보가 있는 질문만 이월"은 `mean_tf` 에서만 성립한다.
+한 턴에 새 질문이 모두 `not_recorded` 이고 이월된 질문도 없으면 채택 없이 그 턴을 쓴다 (`--include_not_record` 이면 not_recorded 질문 중에서 채택한다). `--min_turn N` 을 주면 질문을 N개 채택하기 전에는 doctor_llm 의 조기 답변을 허용하지 않는다.
+`--answer_type tf` 에서는 환자가 기록에 없는 내용에도 `No.` 로 답해 구분할 수 없으므로 모든 질문이 후보가 된다. "기록에 정보가 있는 질문만 이월"과 `--include_not_record` 는 `mean_tf` 에서만 의미가 있다.
 
 ### 정답 확신도 (`voa_method.answer_confidence`)
 
@@ -247,9 +285,9 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 - `dialogues.jsonl` : 케이스별 기록
   - `turns[]` : `n_answered_q_carried`, `n_new_requested`, `t_qa`, `t_before`(예상 정답·`t_before_confidence`), `candidates[]`(`t_after_confidence`, `delta_of_confidence`, `answer_changed`, `prev_answer`, `prev_answer_confidence_after`, `prev_answer_confidence_drop`, `deltas`, `target_gain`, `pred`, `carried`, `born_turn`, `selected`), `selected`, `answered_q_after`, `no_recorded_after`
   - 확신도 기록은 close 면 `probs`, `gold_prob`, `option_mass`, open 이면 `answer_prob`, `first_token_prob`, `tokens`(답 토큰과 확률)가 붙는다.
-  - `selected_qa`, `answered_q_left`, `no_recorded`, `confidence_trace`(채택할 때마다의 확신도), `stop_reason`(`doctor_sufficient` / `max_turn` / `no_question`), `prediction`(최종 답의 선택지 글자), `correct`, `prediction_sub_answer`(sub_answer_llm 이 낸 답 그대로), `doctor_answer`, `doctor_answer_letter`, `doctor_agrees`, `n_answer_changes`(채택한 질문으로 예상 정답이 바뀐 횟수)
+  - `include_not_record`, `n_selected_not_recorded`, `selected_qa`(`label` 이 `not_recorded` 이면 기록에 없다는 응답이 채택된 것), `answered_q_left`, `no_recorded`, `confidence_trace`(채택할 때마다의 확신도), `stop_reason`(`doctor_sufficient` / `max_turn` / `no_question`), `prediction`(최종 답의 선택지 글자), `correct`, `prediction_sub_answer`(sub_answer_llm 이 낸 답 그대로), `doctor_answer`, `doctor_answer_letter`, `doctor_agrees`, `n_answer_changes`(채택한 질문으로 예상 정답이 바뀐 횟수)
   - `gold_prob`(정답 선택지의 확률)은 close 전용이고 평가용으로만 기록한다. 질문 선택에는 쓰지 않는다.
-- `summary.json` : `accuracy`(최종 답 = sub_answer_llm 의 마지막 예상 정답), `doctor_agreement`(doctor_llm 이 `ANSWER` 로 낸 글자가 최종 답과 같았던 비율, close), `mean_answer_changes`, `mean_turns`, `mean_selected_questions`, `mean_patient_questions`, `mean_yes/no/not_recorded`, 처음/마지막 confidence 평균, `mean_delta_of_confidence_selected`, `stop_reasons`, `top_logprobs_used`, `logprob_min_tokens`(토큰 logprobs 를 받으려고 늘린 출력 한도, 0 = 늘리지 않음), LLM 호출·토큰 수. gold_prob 평균과 `min_option_mass` 는 close 전용이다.
+- `summary.json` : `accuracy`(최종 답 = sub_answer_llm 의 마지막 예상 정답), `doctor_agreement`(doctor_llm 이 `ANSWER` 로 낸 글자가 최종 답과 같았던 비율, close), `mean_answer_changes`, `mean_turns`, `mean_selected_questions`, `mean_patient_questions`, `mean_yes/no/not_recorded`, `mean_selected_not_recorded`(`--include_not_record` 로 채택된 not_recorded 질문 수), 처음/마지막 confidence 평균, `mean_delta_of_confidence_selected`, `stop_reasons`, `top_logprobs_used`, `logprob_min_tokens`(토큰 logprobs 를 받으려고 늘린 출력 한도, 0 = 늘리지 않음), LLM 호출·토큰 수. gold_prob 평균과 `min_option_mass` 는 close 전용이다.
 
 ### 로컬 모델과 C-IP 방식 확률 (`hf_client.py`)
 

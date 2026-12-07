@@ -12,6 +12,9 @@
        후보 2개 → 가르는 질문(tiebreak) / 초반 60% 턴 → 원본 select() / 그 외 → 진단을 직접 묻는 질문
   3. UoT 질문에는 환자가 기록(facts_old)만 보고 Yes/No 로 시작해 답하고, 그 응답으로 Ω 를 줄인다
   4. 진단 질문이 정답이면 성공("You guessed it."), max_turn 까지 못 맞히면 실패
+  (평가용) 턴 0 과 매 턴 응답·Ω 갱신 직후에 "그 턴에서 멈췄다면 낼 답" 과 정답 확률을 그 턴의 후보군 Ω 기준으로 구해
+  rec["prob_trace"] 에 남긴다 (method.record_turn_prob. options: medqa 최종 답과 같은 계산 / open: 답 문자열(명칭/값)의
+  확률). --no_turn_probs 로 끈다
 """
 from __future__ import annotations
 
@@ -99,6 +102,12 @@ def parse_args():
                         "tf 에서는 not_recorded 가 없어 효과 없음")
     g.add_argument("--no_question_in_initial", action="store_true",
                    help="의사의 초기 정보에서 question 을 빼고 context[0] 만 사용")
+
+    g = ap.add_argument_group("턴별 정답 확률 (평가용)")
+    g.add_argument("--no_turn_probs", action="store_true",
+                   help="턴별 확률을 계산하지 않음. 기본은 턴 0 과 매 턴 응답 뒤에 그 턴의 후보군 Ω 기준으로 답과 정답 확률을 "
+                        "구해 prob_trace 에 기록 (options: medqa 최종 답과 같은 계산, Ω 가 1개면 호출 없이 확률 1 / "
+                        "open: 선택지 없이 생성한 답 문자열의 확률. 로컬 모델은 정답 명칭·Ω 이름의 teacher forcing 확률도)")
     return ap.parse_args()
 
 
@@ -133,7 +142,36 @@ def summarize(records, max_turn, flow):
                 "mean_tiebreak_questions": mean("n_tiebreak_questions"),
                 "mean_yes": mean("n_yes"), "mean_no": mean("n_no"), "mean_not_recorded": mean("n_not_recorded"),
                 "gold_in_omega_final_rate": mean("gold_in_omega_final")})
+    out.update(summarize_turn_probs(records, max_turn))
     return out
+
+
+def summarize_turn_probs(records, max_turn):
+    """턴별 정답 확률(그 턴의 후보군 Ω 기준)의 평균. 오류 없이 끝난 케이스만 쓰고, 먼저 끝난 케이스는 마지막 턴 값을 유지한다.
+
+    n_active : 그 턴까지 진행한 케이스 수 / gold_prob : 정답 확률 평균 / accuracy : 그 턴의 답이 정답인 비율
+    gold_in_omega : 정답이 Ω 에 남아 있는 비율 / omega_size : 그 턴의 Ω 크기 평균
+    open 모드는 gold_prob_generated, answer_prob 와 (로컬 모델이면) gold_prob_forced, omega_gold_prob 도 낸다"""
+    traces = [r["prob_trace"] for r in records if r.get("prob_trace") and "error" not in r]
+    if not traces:
+        return {}
+
+    def avg(xs):                                                 # 값이 없는(None) 항목은 빼고 평균
+        xs = [float(x) for x in xs if x is not None]
+        return round(sum(xs) / len(xs), 4) if xs else None
+
+    extra = ("gold_prob_generated", "gold_prob_forced", "omega_gold_prob", "answer_prob")
+    rows = []
+    for t in range(min(max_turn, max(len(tr) for tr in traces) - 1) + 1):
+        cur = [tr[min(t, len(tr) - 1)] for tr in traces]
+        row = {"turn": t, "n_cases": len(cur), "n_active": sum(len(tr) > t for tr in traces),
+               "gold_prob": avg(e["gold_prob"] for e in cur), "accuracy": avg(e["correct"] for e in cur),
+               "gold_in_omega": avg(e["gold_in_omega"] for e in cur),
+               "omega_size": avg(len(e["omega"]) for e in cur)}
+        row.update({k: avg(e.get(k) for e in cur) for k in extra if any(k in e for e in cur)})
+        rows.append(row)
+    calls = [r.get("turn_prob_calls", 0) for r in records if r.get("prob_trace")]
+    return {"mean_turn_prob_calls": avg(calls), "prob_by_turn": rows}
 
 
 def run_parallel(tasks, cases, run_case, emit):
@@ -256,7 +294,8 @@ def main():
         + (f" (UoT 는 {int(args.max_turn * method.UOT_PHASE) - 1}턴까지)" if args.flow == "original" else "")
         + f" tiebreak={not args.no_tiebreak} answer_type={args.answer_type}"
         + (" include_not_record=True" if args.include_not_record else "")
-        + (f" n_parallel={args.n_parallel}" if args.n_parallel > 1 else ""))
+        + (f" n_parallel={args.n_parallel}" if args.n_parallel > 1 else "")
+        + f" turn_probs={'off' if args.no_turn_probs else task.final_mode}")
     run_one = method.converse if args.flow == "original" else method.converse_medqa
 
     def run_case(task, i, case, log):
@@ -271,7 +310,8 @@ def main():
             return {"id": case["id"], "flow": args.flow, "target": case["answer"],
                     "error": f"{type(e).__name__}: {e}", "state": -1, "turn": args.max_turn,
                     "correct": False, "correct_dialogue_only": False, "n_questions": len(task.history),
-                    "dialogue": [{"doctor": q, "patient": a} for q, a in task.history]}
+                    "dialogue": [{"doctor": q, "patient": a} for q, a in task.history],
+                    **method.prob_fields(task)}                  # 실패 전까지의 턴별 확률
 
     t0, records = time.time(), []
     with open(run_dir / "dialogues.jsonl", "w", encoding="utf-8") as out:
@@ -307,10 +347,23 @@ def main():
                "elapsed_sec": round(time.time() - t0, 1), "args": vars(args)}
     (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     log("\n================ summary ================")
-    skip = {"exp_name", "run_dir", "data_path", "model", "patient_model", "reasoning_effort", "args"}
+    skip = {"exp_name", "run_dir", "data_path", "model", "patient_model", "reasoning_effort", "args", "prob_by_turn"}
     for k, v in summary.items():
         if k not in skip:
             log(f"{k:>26}: {v}")
+    if summary.get("prob_by_turn"):                              # 먼저 끝난 케이스는 마지막 턴 값을 유지
+        rows = summary["prob_by_turn"]
+        cols = [("gold_prob", "P(gold)"), ("accuracy", "acc"), ("gold_in_omega", "gold∈Ω"), ("omega_size", "|Ω|"),
+                ("gold_prob_generated", "P_gen(gold)"), ("gold_prob_forced", "P_tf(gold)"),
+                ("omega_gold_prob", "P_Ω(gold)")]
+        cols = [(k, h) for k, h in cols if any(r.get(k) is not None for r in rows)]
+        log("\n  턴별 정답 확률 (그 턴의 후보군 Ω 기준"
+            + (", open: 답 문자열 확률. P_gen = 생성된 답이 정답일 때 그 확률, P_tf = 정답 명칭의 teacher forcing 확률)"
+               if args.candidate_mode == "open" else ")"))
+        log(f"  {'turn':>4} {'active':>6} " + " ".join(f"{h:>11}" for _, h in cols))
+        fmt = lambda v: "-" if v is None else f"{v:.4g}"
+        for row in rows:
+            log(f"  {row['turn']:>4} {row['n_active']:>6} " + " ".join(f"{fmt(row.get(k)):>11}" for k, _ in cols))
     log(f"결과 폴더: {run_dir}")
     log_fh.close()
     debug_fh.close()

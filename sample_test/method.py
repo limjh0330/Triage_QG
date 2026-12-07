@@ -20,12 +20,25 @@ original (기본) : 원본 ``src/uot/method.py`` 의 get_guesser_response / get_
 medqa : Ω 가 1개가 되거나 max_turn 에 닿을 때까지 UoT 로 질문하고(후보 2개면 tiebreak), 끝에 답을 정한다
         → converse_medqa().  Ω 가 1개면 그 선택지, 2개 이상 남았으면 VoA 최종 답과 같은 방식으로 지금까지의 대화를 보고
         Ω 안에서 하나를 고른다 (final_answer)
+
+턴별 정답 확률 (두 흐름 공통, 평가용. 질문 선택·Ω 갱신에는 쓰지 않는다) → record_turn_prob(), 기록은 rec["prob_trace"]
+    턴 0 (초기 정보, Ω0) 과 매 턴 응답을 받아 Ω 를 갱신한 직후에, "그 턴에서 멈췄다면 낼 답" 을 medqa 최종 답과 같은
+    규칙(answer_scope + final_answer)으로 구한다: 그 턴의 Ω 가 1개면 그 선택지(확률 1), 2개 이상이면 Ω 에 든 선택지만
+    보여 주고 판독기 확률을 읽는다. 정보는 그 턴의 질문/응답까지 (not_recorded 응답은 --include_not_record 일 때만,
+    guess 질문은 정답과 대조해 답하므로 넣지 않는다). 같은 범위·정보는 다시 호출하지 않으므로 medqa 흐름의 마지막 턴 값은
+    최종 답(prediction, final_probs)과 같다.
+    --candidate_mode open 은 Ω 가 선택지가 아닌 진단명이라 선택지 글자 대신 답 문자열(명칭/값)의 확률을 쓴다
+    (_open_turn_prob: 선택지 없이 답을 생성. 로컬 모델은 teacher forcing 으로 정답 명칭과 Ω 이름의 확률도 구한다).
+    이때 마지막 턴 값은 최종 답(선택지 글자)과 계산이 다르다.
 """
 from __future__ import annotations
+
+import math
 
 import medqa_prompts as P
 import uot_bridge as B
 import voa_method as V
+import voa_prompts as VP
 
 U = B.U
 UOT_PHASE = 0.6               # 원본: ques_id < int(max_turn * 0.6) 일 때만 UoT
@@ -149,6 +162,7 @@ def _ask_from_record(task, node, question: str, kind: str, table, turn_no: int, 
     turn = {"turn": turn_no, "type": kind, "question": question, "answer": answer, "answer_label": label,
             "omega_before": omega_before, "omega_after": list(node.items), "candidates": table}
     _log_turn(log, turn)
+    record_turn_prob(task, turn_no, kind, node.items, log)    # 이 질문/응답까지, 응답을 반영한 Ω 기준
     return node, turn
 
 
@@ -164,6 +178,7 @@ def _common_record(task, case, omega_init, node, turns) -> dict:
         "n_uot_questions": sum(t["type"] == "uot" for t in turns),
         "n_tiebreak_questions": sum(t["type"] == "tiebreak" for t in turns),
         "n_yes": labels.count("yes"), "n_no": labels.count("no"), "n_not_recorded": labels.count("not_recorded"),
+        **prob_fields(task),
         "notes": list(task.notes),
         "llm_calls": task.llm.case_calls + (task.patient_llm.case_calls if task.patient_llm is not task.llm else 0),
     }
@@ -185,6 +200,7 @@ def converse(task, case: dict, log) -> dict:
     task.start_case(case)
     node = _first_node(task, case, log)
     omega_init = list(node.items)
+    record_turn_prob(task, 0, None, node.items, log)
 
     turns, count, state, final, decided_by = [], 0, -1, None, None
     while True:
@@ -199,10 +215,12 @@ def converse(task, case: dict, log) -> dict:
         if kind == "guess":                                # 진단을 직접 묻는 질문: 정답 여부만 확인
             answer = get_examiner_response(task, question, False)
             task.history.append((question, answer))
+            task.guess_idx.add(len(task.history) - 1)
             turn = {"turn": count + 1, "type": kind, "question": question, "answer": answer,
                     "answer_label": None, "omega_before": list(node.items), "omega_after": list(node.items),
                     "candidates": []}
             _log_turn(log, turn)
+            record_turn_prob(task, count + 1, kind, node.items, log)   # 정보·Ω 가 그대로라 직전 턴 값 (호출 없음)
             if P.SUCCESS_MARK in answer.lower():
                 turns.append(turn)
                 state, final, decided_by = 1, question, "guess"
@@ -259,19 +277,203 @@ class _VoAAnswerer:
         return "\n".join(f"{k}. {v}" for k, v in self.case["options"].items())
 
 
+def answer_info(task):
+    """답을 계산할 때 보는 질문/응답. guess 질문(정답과 대조해 답함)은 빼고, 기록에 없다는 응답(not_recorded)의 질문은
+    VoA 기본처럼 빼며 --include_not_record 이면 VoA --include_not_record 처럼 그 응답('not in my record')도 넣는다."""
+    return [(q, a) for i, (q, a) in enumerate(task.history)
+            if i not in task.guess_idx
+            and (task.include_not_record or B.answer_label(a, task.answer_type) != "not_recorded")]
+
+
 def final_answer(task, letters):
     """지금까지의 대화를 보고 letters 중 하나를 고른다. VoA 의 최종 답(sub_answer_llm 의 예상 정답)과 같은 방식.
 
-    정보 = 초기 정보(context[0]) + 질문/응답. 기록에 없다는 응답(not_recorded)의 질문은 VoA 기본처럼 넣지 않고,
-    --include_not_record 이면 VoA --include_not_record 처럼 그 응답('not in my record')도 그대로 넣는다.
+    정보 = 초기 정보(context[0]) + answer_info(task).
     선택지별 확률에서 가장 큰 글자를 고른다. 확률을 읽지 못하면 VoA 처럼 균등 분포 → 첫 글자 (notes 에 남는다).
+    같은 범위·정보는 케이스 안에서 다시 계산하지 않는다 (턴별 확률과 최종 답이 같은 호출을 나눠 쓴다).
     반환: (글자, {"mode": 계산 방식, "probs": {글자: 확률}})"""
-    info = [(q, a) for q, a in task.history
-            if task.include_not_record or B.answer_label(a, task.answer_type) != "not_recorded"]
-    answerer = _VoAAnswerer(task, letters)
-    conf = V.answer_confidence(answerer, info)
-    task.final_mode = answerer.confidence_mode             # logprobs 를 거부해 verbalized 로 바뀌면 다음 케이스부터 그대로
-    return conf["pred"], {"mode": conf["mode"], "probs": {k: round(float(v), 4) for k, v in conf["probs"].items()}}
+    info = answer_info(task)
+    key = (tuple(letters), tuple(info))
+    if key not in task.answer_cache:
+        answerer = _VoAAnswerer(task, letters)
+        conf = V.answer_confidence(answerer, info)
+        task.final_mode = answerer.confidence_mode         # logprobs 를 거부해 verbalized 로 바뀌면 다음 케이스부터 그대로
+        task.answer_cache[key] = (conf["pred"], {"mode": conf["mode"],
+                                                 "probs": {k: round(float(v), 4) for k, v in conf["probs"].items()}})
+    return task.answer_cache[key]
+
+
+def omega_letters(case: dict, items) -> list:
+    """후보 Ω 의 이름을 선택지 글자로. 선택지와 맞지 않는 이름(open 모드의 제안 진단)은 빠진다."""
+    opts = case["options"]
+    texts = list(opts.values())
+    return sorted({k for k in opts if any(B.canon(i, texts) == opts[k] for i in items)})
+
+
+def answer_scope(task, items):
+    """후보 Ω(items) 일 때 답을 고르는 범위와 그 출처. medqa 의 최종 답과 턴별 확률이 같이 쓴다.
+    반환: (글자 목록, uot_single | llm_within_omega | llm_all_options)"""
+    letters = list(task.case["options"].keys())
+    om = omega_letters(task.case, items)
+    if task.candidate_mode == "open":                      # 제안 진단은 선택지가 아니므로 전체 선택지에서 고른다
+        return letters, "llm_all_options"
+    if len(om) == 1:
+        return om, "uot_single"                            # UoT 가 하나로 좁힘
+    return (om, "llm_within_omega") if om else (letters, "llm_all_options")
+
+
+def _option_turn_prob(task, items) -> dict:
+    """options 모드: 범위 = answer_scope(그 턴의 Ω). Ω 가 1개면 그 선택지에 확률 1 (호출 없음), 아니면 final_answer 로
+    Ω 에 든 선택지 글자의 확률. gold 가 범위 밖(Ω 에서 빠짐)이면 gold_prob 0."""
+    gold = task.case["answer_idx"]
+    letters, source = answer_scope(task, items)
+    if source == "uot_single":
+        pred, f = letters[0], {"mode": None, "probs": {letters[0]: 1.0}}
+    else:
+        pred, f = final_answer(task, letters)
+    return {"letters": letters, "source": source, "mode": f["mode"], "probs": f["probs"], "pred": pred,
+            "gold_prob": f["probs"].get(gold, 0.0), "correct": pred == gold}
+
+
+# ---- open 모드: 선택지 글자가 아니라 답 문자열(명칭/값)의 확률
+class _VoAOpenReader(_VoAAnswerer):
+    """VoA --question_type open 의 판독기(선택지를 보여 주지 않고 짧은 답을 생성)에 넘기는 설정 묶음."""
+    question_type, close = "open", False
+
+    def __init__(self, task):
+        super().__init__(task, list(task.case["options"]))
+        self.confidence_mode = task.open_mode              # logprob (API 가 거부하면 verbalized)
+        self.auto_fallback = task.open_mode == "logprob"
+
+
+def _open_messages(task, info):
+    """open 판독기 프롬프트 (VoA 의 sub_answer_open_prompt). 생성과 teacher forcing 이 같은 프롬프트를 쓴다."""
+    reader = _VoAOpenReader(task)
+    prompt = VP.sub_answer_open_prompt.format(info=V._info_text(reader, info), question=task.case["question"])
+    return [{"role": "user", "content": prompt}]
+
+
+def _p(x):
+    """확률 기록용: 문자열 확률은 아주 작아질 수 있어 소수점 자리 대신 유효숫자 6자리로 남긴다."""
+    return None if x is None else float(f"{float(x):.6g}")
+
+
+def _lp(p):
+    return round(math.log(p), 4) if p else None             # 0 이면 None (JSON 에 -Infinity 를 쓰지 않도록)
+
+
+def _cached(task, key, fn):
+    if key not in task.answer_cache:
+        task.answer_cache[key] = fn()
+    return task.answer_cache[key]
+
+
+def _open_generate(task, info) -> dict:
+    """선택지 없이 답을 생성하고 생성된 답 토큰들의 확률을 읽는다 (voa_method._open_logprob / _open_verbalized)."""
+    def run():
+        reader = _VoAOpenReader(task)
+        conf = V.answer_confidence(reader, info)
+        task.open_mode = reader.confidence_mode            # logprobs 를 거부해 verbalized 로 바뀌면 다음 케이스부터 그대로
+        return conf
+    return _cached(task, ("open_generate", tuple(info)), run)
+
+
+def _open_letter(task, answer: str):
+    """생성된 답 → 같은 뜻의 선택지 글자 (채점용. 이름이 같으면 코드로, 아니면 LLM 이 선택지와 맞춘다. 없으면 None)."""
+    return _cached(task, ("open_match", answer), lambda: V.match_answer_to_option(_VoAOpenReader(task), answer))
+
+
+def _forced_scores(task, info, names) -> dict:
+    """로컬 모델 전용: 각 문자열이 답으로 나올 확률 (teacher forcing). {문자열: {"logprob", "tokens"}}"""
+    def run():
+        rows = task.llm.score_continuations(_open_messages(task, info), list(names), tag="turn_prob_forced",
+                                            meta={"names": list(names)})
+        return {r["text"]: r for r in rows}
+    return _cached(task, ("open_forced", tuple(info), tuple(names)), run)
+
+
+def _open_turn_prob(task, items) -> dict:
+    """open 모드: 판독기가 선택지 없이 답(명칭/값)을 생성하고, 그 문자열들의 확률을 쓴다.
+
+    공통 (API, 로컬)
+      answer, answer_prob   : 생성된 답과 그 확률 = 답 토큰 확률의 곱 (verbalized 면 None, answer_confidence 에 말한 확률)
+      correct               : 생성된 답이 정답 선택지와 같은 뜻인지 (_open_letter)
+      gold_prob_generated   : 생성된 답이 정답이면 그 답의 확률, 아니면 0 (API 에서 관측할 수 있는 정답 확률)
+    로컬 모델만 (teacher forcing 으로 아무 문자열의 확률이나 구할 수 있음)
+      gold_prob_forced      : 정답 명칭(gold 선택지 문자열)이 답으로 나올 확률 = Π p(정답 토큰 | 앞 토큰)
+      omega_probs           : 그 턴의 후보군 Ω 이름마다 같은 확률을 구해 Ω 안에서 정규화한 분포
+      omega_gold_prob       : 그 분포에서 정답 이름의 확률 (정답이 Ω 에 없으면 0)
+    gold_prob = 로컬은 gold_prob_forced, API 는 gold_prob_generated"""
+    c = task.case
+    info = answer_info(task)
+    conf = _open_generate(task, info)
+    answer = conf["pred"]
+    letter = _open_letter(task, answer)
+    correct = letter == c["answer_idx"]
+    p_answer = conf["answer_prob"] if conf.get("answer_prob") is not None else conf["confidence"]
+    out = {"source": "open_generate", "mode": conf["mode"], "pred": answer, "answer_letter": letter,
+           "correct": correct, "answer_prob": _p(conf.get("answer_prob")),
+           "answer_logprob": _lp(conf.get("answer_prob")),
+           "answer_confidence": _p(conf["confidence"]), "first_token_prob": _p(conf.get("first_token_prob")),
+           "answer_tokens": [[t, _p(p)] for t, p in conf.get("tokens") or []],
+           "gold_text": c["answer"], "gold_prob_generated": _p(p_answer if correct else 0.0),
+           "gold_prob_forced": None, "omega_probs": None, "omega_pred": None, "omega_gold_prob": None}
+    if hasattr(task.llm, "score_continuations"):
+        names = list(dict.fromkeys(list(items) + [c["answer"]]))     # Ω 이름 + 정답 명칭 (같은 문자열은 한 번)
+        sc = _forced_scores(task, info, names)
+        g = sc[c["answer"]]
+        out.update(gold_prob_forced=_p(math.exp(g["logprob"])), gold_logprob_forced=round(g["logprob"], 4),
+                   gold_token_probs=[[t, _p(p)] for t, p in g["tokens"]])
+        if items:
+            top = max(sc[i]["logprob"] for i in items)
+            w = {i: math.exp(sc[i]["logprob"] - top) for i in items}   # softmax(Ω 이름의 로그확률)
+            z = sum(w.values())
+            probs = {i: v / z for i, v in w.items()}
+            hit = next((i for i in items if B.canon(i, [c["answer"]])), None)
+            out.update(omega_probs={i: _p(p) for i, p in probs.items()},
+                       omega_logprobs={i: round(sc[i]["logprob"], 4) for i in items},
+                       omega_pred=max(items, key=lambda i: probs[i]),
+                       omega_gold_prob=_p(probs[hit] if hit is not None else 0.0))
+    out["gold_prob_def"] = "forced" if out["gold_prob_forced"] is not None else "generated"
+    out["gold_prob"] = out["gold_prob_forced"] if out["gold_prob_forced"] is not None else out["gold_prob_generated"]
+    return out
+
+
+def record_turn_prob(task, turn_no: int, kind, items, log) -> None:
+    """그 턴에서 멈췄다면 낼 답과 정답 확률을 task.prob_trace 에 더한다 (평가용).
+    options 모드는 선택지 글자의 확률(_option_turn_prob), open 모드는 답 문자열의 확률(_open_turn_prob)."""
+    if not task.turn_probs:
+        return
+    calls = task.llm.case_calls
+    body = (_open_turn_prob if task.candidate_mode == "open" else _option_turn_prob)(task, items)
+    task.turn_prob_calls += task.llm.case_calls - calls
+    entry = {"turn": turn_no, "type": kind, "n_info": len(answer_info(task)), "omega": list(items),
+             # 정답 진단이 Ω 에 남아 있는지 (gold_in_omega_final 과 같은 정의)
+             "gold_in_omega": any(B.canon(i, [task.case["answer"]]) for i in items), **body}
+    task.prob_trace.append(entry)
+    head = "  [0] 초기 정보만:" if turn_no == 0 else "     "
+    ok = "O" if entry["correct"] else "X"
+    if task.candidate_mode == "open":
+        om = "" if entry["omega_gold_prob"] is None else \
+            f" | P_Ω(gold)={entry['omega_gold_prob']:.3g} (Ω {len(items)}개, 예상 {entry['omega_pred']!r})"
+        p_ans = entry["answer_prob"] if entry["answer_prob"] is not None else entry["answer_confidence"]
+        log(f"{head} P(gold={entry['gold_text']!r}) = {entry['gold_prob']:.3g} [{entry['gold_prob_def']}] | "
+            f"답 {entry['pred']!r} p={p_ans:.3g} (→{entry['answer_letter']}) {ok}{om}")
+        return
+    scope = f"Ω={''.join(entry['letters'])}" if entry["source"] != "llm_all_options" else "전체 선택지"
+    log(f"{head} P(gold={task.case['answer_idx']} | {scope}) = {entry['gold_prob']:.3f}  예상 {entry['pred']} {ok}  "
+        f"[{entry['mode'] or entry['source']}: " + " ".join(f"{k}={v:.2f}" for k, v in entry["probs"].items()) + "]")
+
+
+def prob_fields(task) -> dict:
+    """케이스 기록에 넣는 턴별 확률 (오류로 끝난 케이스도 그때까지의 값을 남길 수 있게 따로 둔다)."""
+    if not task.turn_probs:
+        return {}
+    tr = task.prob_trace
+    return {"prob_trace": list(tr),
+            "initial_gold_prob": tr[0]["gold_prob"] if tr else None,
+            "final_turn_gold_prob": tr[-1]["gold_prob"] if tr else None,
+            "turn_prob_calls": task.turn_prob_calls}
 
 
 def _fmt_probs(f) -> str:
@@ -288,8 +490,8 @@ def converse_medqa(task, case: dict, log) -> dict:
     task.start_case(case)
     node = _first_node(task, case, log)
     omega_init = list(node.items)
+    record_turn_prob(task, 0, None, node.items, log)
     letters = list(case["options"].keys())
-    opt_texts = [case["options"][k] for k in letters]
 
     turns, count, stop = [], 0, "max_turn"
     while count < task.max_turn:
@@ -310,17 +512,13 @@ def converse_medqa(task, case: dict, log) -> dict:
     if stop == "max_turn" and len(node.items) == 1:
         stop = "omega_single"
 
-    omega_letters = sorted({k for k in letters
-                            if any(B.canon(i, opt_texts) == case["options"][k] for i in node.items)})
     pred_dialogue, final_dialogue = final_answer(task, letters)   # 대화만 보고 전체 선택지에서 선택
+    scope, source = answer_scope(task, node.items)
     final = None
-    if task.candidate_mode == "open":
-        pred, source, final = pred_dialogue, "llm_all_options", final_dialogue
-    elif len(omega_letters) == 1:
-        pred, source = omega_letters[0], "uot_single"      # UoT 가 하나로 좁힘
+    if source == "uot_single":
+        pred = scope[0]                                    # UoT 가 하나로 좁힘
     else:                                                  # Ω 가 2개 이상 남음 → 대화를 보고 Ω 안에서 하나를 고른다
-        pred, final = final_answer(task, omega_letters or letters)
-        source = "llm_within_omega" if omega_letters else "llm_all_options"
+        pred, final = final_answer(task, scope)            # (open 이거나 Ω 를 선택지와 맞추지 못하면 전체 선택지)
     gold = case["answer_idx"]
     rec = _common_record(task, case, omega_init, node, turns)
     rec.update({

@@ -24,6 +24,7 @@ C-IP 의 확률 계산 (공식 코드 ``compute_posteriors`` / ``get_class_probs
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -274,6 +275,39 @@ class HFModel:
             with torch.no_grad():
                 out = self.model(**inputs)
             return out.logits[0, -1].float().cpu(), inputs["input_ids"].shape[1]
+
+    def continuation_logprobs(self, messages: List[Dict[str, str]], continuations: Sequence[str]):
+        """assistant 턴이 시작된 직후(render(messages)) 각 문자열이 답으로 나올 로그확률을 토큰별로 (teacher forcing).
+
+        문자열 토큰 = 그 문자열만 따로 토큰화한 것 (모델이 그 턴을 새로 쓰기 시작할 때와 같은 경계). 턴 종료 토큰은 넣지
+        않는다 = "답이 이 문자열로 시작할 확률". 프롬프트는 한 번만 계산하고 KV 캐시를 잘라 가며 재사용한다
+        (캐시를 자를 수 없는 모델은 문자열마다 전체를 다시 계산).
+        반환: ([[(토큰 id, 로그확률), ...] 문자열마다], 프롬프트 토큰 수)"""
+        import torch
+        with self._lock:
+            base = self._encode_text(self.render(messages))
+            conts = [self._encode_text(c) for c in continuations]
+            rows: List[List[Tuple[int, float]]] = []
+            with torch.no_grad():
+                first = self.model(input_ids=torch.tensor([base], dtype=torch.long, device=self.device), use_cache=True)
+                cache = first.past_key_values
+                head = torch.log_softmax(first.logits[0, -1].float(), dim=-1)     # 첫 토큰 위치의 분포
+                del first
+                for ids in conts:
+                    if not ids:
+                        rows.append([])
+                        continue
+                    if hasattr(cache, "crop"):
+                        x = torch.tensor([ids], dtype=torch.long, device=self.device)
+                        out = self.model(input_ids=x, past_key_values=cache, use_cache=True)
+                        cache.crop(len(base))                                    # 프롬프트까지로 되돌린다
+                        steps = [head] + list(torch.log_softmax(out.logits[0, :-1].float(), dim=-1))
+                    else:
+                        x = torch.tensor([base + ids], dtype=torch.long, device=self.device)
+                        out = self.model(input_ids=x)
+                        steps = list(torch.log_softmax(out.logits[0, len(base) - 1:-1].float(), dim=-1))
+                    rows.append([(int(t), float(s[t])) for t, s in zip(ids, steps)])
+        return rows, len(base)
 
     def class_token_id(self, prefill: str, name: str) -> int:
         """클래스 이름의 첫 토큰 id (C-IP: 이름이 여러 토큰이면 첫 토큰).
@@ -557,6 +591,19 @@ class HFChatClient:
             top.setdefault(token, prob)
             positions.append({"token": token, "prob": prob, "top": top})
         return tok.decode(content, skip_special_tokens=True), positions
+
+    def score_continuations(self, messages: List[Dict[str, str]], continuations: Sequence[str],
+                            tag: str = "", meta: Optional[dict] = None) -> List[Dict[str, Any]]:
+        """각 문자열이 assistant 답으로 나올 확률 (teacher forcing, 전체 어휘 softmax 기준). API 로는 구할 수 없는 값.
+        반환: 문자열마다 {"text", "logprob": 토큰 로그확률의 합, "tokens": [(토큰, 확률) ...]}. 호출 1번으로 센다."""
+        self._check_budget()
+        m = self.shared.load()
+        rows, n_prompt = m.continuation_logprobs(messages, continuations)
+        self._count(n_prompt, 0)
+        dec = m.tokenizer.decode
+        return [{"text": text, "logprob": sum(lp for _, lp in row),
+                 "tokens": [(dec([tid]), math.exp(lp)) for tid, lp in row]}
+                for text, row in zip(continuations, rows)]
 
     # ------------------------------------------------------------------ C-IP 방식 확률
     def class_token_probs(self, messages: List[Dict[str, str]], prefill: str, classes: Sequence[str],

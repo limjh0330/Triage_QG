@@ -92,6 +92,22 @@ get_guesser_response()
 
 두 흐름 공통 지표: `mean_uot_questions`, `mean_tiebreak_questions`, `mean_yes`, `mean_no`, `mean_not_recorded`, `gold_in_omega_final_rate`.
 
+### 턴별 정답 확률 (평가용, 두 흐름 공통)
+
+턴 0(초기 정보, Ω0)과 매 턴 응답을 받아 Ω 를 갱신한 직후에, **그 턴에서 멈췄다면 낼 답**과 정답 확률을 그 턴의 후보군 Ω 기준으로 구해 `prob_trace` 에 남긴다 (`method.record_turn_prob`). 질문 선택·Ω 갱신·최종 답에는 쓰지 않는다. `--no_turn_probs` 로 끈다.
+
+- options 모드: 계산은 medqa 최종 답과 같다 (`answer_scope` + `final_answer`): Ω 가 1개면 그 선택지에 확률 1 (호출 없음), 2개 이상이면 Ω 에 든 선택지만 프롬프트에 보여 주고 판독기 확률을 읽는다. Ω 를 선택지와 맞추지 못하면 전체 선택지. 정답이 Ω 에서 빠졌으면 `gold_prob` 0.
+- `--candidate_mode open` (**답 문자열의 확률**, `method._open_turn_prob`): Ω 는 LLM 이 제안한 진단명이라 선택지 글자 대신 답의 명칭/값 자체의 확률을 쓴다. 판독기는 VoA `--question_type open` 의 것(`sub_answer_open_prompt`: 선택지 없이 짧은 답을 쓰게 함)이다.
+  - 공통 (API, 로컬): 판독기가 답 ŷ 를 생성(greedy)하고 생성된 토큰의 확률을 읽는다. `answer_prob` = Π p(ŷ_i | x, ŷ_<i) (첫 줄의 글자·숫자가 든 토큰만, VoA open 과 같은 정의), `answer_confidence` = 토큰 평균 확률 exp(mean log p). `correct` = ŷ 가 정답 선택지와 같은 뜻인지 (이름이 같으면 코드로, 아니면 `answer_match_prompt` 로 LLM 이 맞춤). `gold_prob_generated` = `correct` 이면 `answer_prob`, 아니면 0.
+  - 로컬 모델만 (`HFChatClient.score_continuations`, teacher forcing): 같은 프롬프트의 assistant 턴 시작 뒤에 문자열을 그대로 넣고 토큰별 확률을 곱한다. `gold_prob_forced` = P(정답 명칭) = Π p(g_i | x, g_<i) (정답 선택지 문자열, 턴 종료 토큰은 넣지 않음 = "답이 이 문자열로 시작할 확률"), `omega_probs` = Ω 이름마다 같은 확률을 구해 Ω 안에서 정규화한 분포, `omega_gold_prob` = 그 분포에서 정답 이름의 확률 (정답이 Ω 에 없으면 0). 프롬프트는 한 번만 계산하고 KV 캐시를 재사용한다.
+  - API 모델은 Chat Completions 가 생성한 토큰의 logprob 만 돌려주므로 임의 문자열(정답 명칭, Ω 이름)의 확률을 구할 수 없다. 그래서 `gold_prob_forced`, `omega_*` 는 null 이고, 생성된 답이 정답일 때만 정답 확률이 관측된다 (`gold_prob_generated`). logprobs 를 거부하면 verbalized(답과 그 답이 맞을 확률을 JSON 으로 말하게 함)로 바뀌고 `answer_prob` 은 null, 말한 확률은 `answer_confidence`.
+  - `gold_prob` = 로컬은 `gold_prob_forced`, API 는 `gold_prob_generated` (`gold_prob_def` = forced / generated). 확률은 아주 작아질 수 있어 유효숫자 6자리로 남기고 `answer_logprob`, `gold_logprob_forced`, `omega_logprobs` 도 기록한다.
+  - 호출: 턴마다 생성 1번 (+ 이름이 다르면 맞추기 1번, + 로컬은 문자열 확률 1번). 최종 답(`prediction`)은 그대로 선택지 글자 방식이라 open 에서는 마지막 턴 값과 계산이 다르다.
+- 정보: 그 턴의 질문/응답까지. not_recorded 응답은 최종 답처럼 `--include_not_record` 일 때만 넣는다 (그래서 not_recorded 턴은 Ω·정보가 그대로라 직전 턴 값과 같다). original 흐름의 guess 질문은 정답과 대조해 답하므로 넣지 않는다.
+- 같은 범위·정보는 케이스 안에서 다시 계산하지 않는다. 그래서 options 모드 medqa 흐름의 마지막 턴 값은 최종 답(`prediction`, `final_probs`)과 같고, 최종 답 계산에 호출이 더 들지 않는다. 늘어나는 호출은 Ω 가 2개 이상인 턴마다 1번 (`turn_prob_calls`).
+- `prob_trace[]`: `turn`(0 = 초기 정보), `type`(uot/tiebreak/guess), `n_info`(읽은 질문/응답 수), `omega`, `letters`(답을 고른 범위, options 모드), `source`(`uot_single`/`llm_within_omega`/`llm_all_options`/`open_generate`), `mode`(logit/logprob/verbalized, Ω 1개면 null), `probs`, `pred`, `gold_in_omega`(정답 진단이 그 턴의 Ω 에 남아 있는지, `gold_in_omega_final` 과 같은 정의), `gold_prob`, `correct`. 케이스 기록에 `initial_gold_prob`, `final_turn_gold_prob`, `turn_prob_calls` 도 넣는다.
+- `summary.json` 의 `prob_by_turn`: 턴별 `n_active`(그 턴까지 진행한 케이스 수), 평균 `gold_prob`, `accuracy`, `gold_in_omega`, `omega_size`(그 턴의 Ω 크기) (open 은 `gold_prob_generated`, `answer_prob`, 로컬이면 `gold_prob_forced`, `omega_gold_prob` 도). 먼저 끝난 케이스는 마지막 턴 값을 유지한다. `run.log` 끝에 같은 표를 찍는다.
+
 ## reward 계산
 
 `src/uot/uot.py` 의 `UoTNode` 를 그대로 쓴다. sample_test 는 reward 를 직접 계산하지 않고 값을 읽어 기록만 한다.

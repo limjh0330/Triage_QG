@@ -88,15 +88,28 @@ class MedQAUoTTask:
         # medqa 흐름의 최종 답 계산 방식 (run_voa_medqa.py --confidence_mode auto 와 같음). 전체 logit 을 읽을 수 있는
         # 로컬 모델은 logit, 아니면 logprob (거부되면 method.final_answer 가 verbalized 로 바꾼다)
         self.final_mode = "logit" if hasattr(llm, "class_token_probs") else "logprob"
+        # --candidate_mode open 의 턴별 확률: 선택지 없이 생성한 답(명칭/값)의 토큰 확률. API 가 logprobs 를 거부하면
+        # verbalized 로 바꾼다. 로컬 모델은 문자열 확률(teacher forcing, method._forced_scores)도 함께 구한다
+        self.open_mode = "logprob"
+        # 턴 0 과 매 턴 응답 뒤에, 그 턴의 후보군 Ω 기준 정답 확률을 구한다 (method.record_turn_prob, 평가용)
+        self.turn_probs = not getattr(args, "no_turn_probs", False)
         # 케이스 상태
         self.root = None
         self.case: Optional[dict] = None
         self.history: List[Tuple[str, str]] = []         # 실제로 주고받은 (질문, 응답)
+        self.guess_idx: set = set()                      # history 중 guess 질문(정답과 대조해 답함)의 위치. 답 계산 정보에서 뺀다
+        self.answer_cache: Dict[tuple, tuple] = {}       # method.final_answer: (선택지 범위, 정보) → 결과
+        self.prob_trace: List[dict] = []                 # 턴별 정답 확률 (턴 0 = 초기 정보)
+        self.turn_prob_calls = 0                         # 턴별 확률에 쓴 LLM 호출 수
         self.notes: List[str] = []
 
     def start_case(self, case: dict) -> None:
         self.case = case
         self.history = []
+        self.guess_idx = set()
+        self.answer_cache = {}
+        self.prob_trace = []
+        self.turn_prob_calls = 0
         self.notes = []
         for c in {id(self.llm): self.llm, id(self.patient_llm): self.patient_llm}.values():
             c.start_case()
@@ -270,6 +283,27 @@ def parse_generated(rsp: str, items: List[str], n: int) -> List[dict]:
         out.append({"question": q, "items_yes": yes, "items_no": no})
         if len(out) >= n:
             break
+    return out
+
+
+def parse_list(rsp: str) -> List[str]:
+    """open set 응답('["diagnosis1", "diagnosis2", ...]') → 이름 목록 (initialize_open_set / renew_open_set)."""
+    m = re.search(r"\[.*\]", rsp, re.S)
+    vals = None
+    if m:
+        for loader in (json.loads, ast.literal_eval):        # 원본의 eval() 대신 안전한 파서
+            try:
+                vals = loader(m.group(0))
+                break
+            except Exception:                                # noqa: BLE001
+                continue
+    if not isinstance(vals, (list, tuple, set)):
+        vals = [re.sub(r"^\s*(?:\d+[.)]|[-•*])\s*", "", l).strip(" \"'") for l in rsp.splitlines()]
+    out: List[str] = []
+    for v in vals:
+        v = str(v).strip()
+        if v and v not in out:
+            out.append(v)
     return out
 
 

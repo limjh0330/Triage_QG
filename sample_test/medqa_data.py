@@ -27,6 +27,7 @@ DATASETS = {
     "sample8":       "clean/medqa_dev_convo_sample8.jsonl",      # MedQA dev 8건 (빠른 점검용)
     "medqa_dev":     "medqa_dev_convo.jsonl",                    # MedQA dev 전체 (1272)
     "medqa_dig":     "medqa_dev_convo_dig.jsonl",                # MedQA dev 중 진단 문항 (198)
+    "medqa_test":     "medqa_test_convo_dig.jsonl",                # MedQA test 전체 (1273)
     "mediq_dev":     "MediQ/all_dev_good.jsonl",                 # MediQ dev (1272)
     "mediq_test":    "MediQ/medqa_test_convo(mediQ).jsonl",      # MediQ test (1273)
     "triage_test":   "clean/triageagent_test_atomic_data.jsonl", # TriageAgent test (ESI, 77)

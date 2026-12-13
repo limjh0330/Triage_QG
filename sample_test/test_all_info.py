@@ -214,9 +214,9 @@ def main():
 
     import voa_method
     # VoATask 는 질문 단계 설정도 받지만 여기서는 답변·확률 부분(answer_confidence)만 쓴다.
-    # confidence_metric 은 질문 선택용이라 결과에 영향이 없고, close / open 모두 되는 max_prob 로 둔다.
+    # confidence_metric 은 질문 선택용이라 결과에 영향이 없고, close / open 모두 되는 max 로 둔다.
     task_args = SimpleNamespace(n_sub_q=0, max_turn=0, min_turn=0, question_type=args.question_type,
-                                answer_type="mean_tf", patient_sources=["facts_old"], confidence_metric="max_prob",
+                                answer_type="mean_tf", patient_sources=["facts_old"], confidence_metric="max",
                                 confidence_mode=args.confidence_mode, top_logprobs=args.top_logprobs)
     try:
         task = voa_method.VoATask(task_args, llm, llm, llm)

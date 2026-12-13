@@ -85,7 +85,7 @@ class MedQAUoTTask:
         self.include_not_record = bool(getattr(args, "include_not_record", False))
         self.patient_sources = list(args.patient_sources)
         self.question_in_initial = not args.no_question_in_initial
-        # medqa 흐름의 최종 답 계산 방식 (run_voa_medqa.py --confidence_mode auto 와 같음). 전체 logit 을 읽을 수 있는
+        # medqa 흐름의 최종 답 계산 방식 (run_voa_medqa.py 의 기본 confidence_mode 와 같고, logprobs 거부 시 verbalized 로 바꿈). 전체 logit 을 읽을 수 있는
         # 로컬 모델은 logit, 아니면 logprob (거부되면 method.final_answer 가 verbalized 로 바꾼다)
         self.final_mode = "logit" if hasattr(llm, "class_token_probs") else "logprob"
         # --candidate_mode open 의 턴별 확률: 선택지 없이 생성한 답(명칭/값)의 토큰 확률. API 가 logprobs 를 거부하면

@@ -81,7 +81,7 @@ def parse_args():
     g.add_argument("--n_extend_layers", type=int, default=3)
     g.add_argument("--n_potential_actions", type=int, default=3)
     g.add_argument("--n_pruned_nodes", type=float, default=0)
-    g.add_argument("--max_turn", type=int, default=5,
+    g.add_argument("--max_turn", type=int, default=10,
                    help="원본 MD 과제와 같은 5. original 은 앞 60%% 턴만 UoT 사용")
 
     g = ap.add_argument_group("후보 집합 Ω")

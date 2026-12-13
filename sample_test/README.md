@@ -85,7 +85,7 @@ get_guesser_response()
 - 최종 답 (`method.final_answer`):
   - `options`: Ω 가 1개면 그 선택지(`uot_single`). 2개 이상 남았으면(`max_turn` 도달, `omega_two`, `no_question`) VoA 최종 답과 같은 방식으로 지금까지의 대화를 보고 **Ω 안에서** 하나를 고른다(`llm_within_omega`).
   - `open`: 대화만 보고 전체 선택지에서 고른다(`llm_all_options`).
-  - VoA 와 같은 점: `voa_method.answer_confidence` 를 그대로 부른다. 정보 = context[0] + 질문/응답 (기록에 없다는 응답의 질문은 뺀다. `--include_not_record` 를 주면 VoA 와 같이 그 응답도 넣는다. `mean_tf` 에서만 의미가 있고, Ω 축소에는 쓰지 않는다). 선택지별 확률에서 가장 큰 글자를 고른다. 확률 계산은 `run_voa_medqa.py --confidence_mode auto` 와 같다: 로컬 모델은 `logit`(C-IP 방식), API 모델은 `logprob`(top_logprobs 5), logprobs 를 거부하면 `verbalized`. 확률을 읽지 못하면 균등 분포 → 첫 글자.
+  - VoA 와 같은 점: `voa_method.answer_confidence` 를 그대로 부른다. 정보 = context[0] + 질문/응답 (기록에 없다는 응답의 질문은 뺀다. `--include_not_record` 를 주면 VoA 와 같이 그 응답도 넣는다. `mean_tf` 에서만 의미가 있고, Ω 축소에는 쓰지 않는다). 선택지별 확률에서 가장 큰 글자를 고른다. 확률 계산은 `run_voa_medqa.py` 의 기본 `--confidence_mode` 와 같다: 로컬 모델은 `logit`(C-IP 방식), API 모델은 `logprob`(top_logprobs 5), logprobs 를 거부하면 `verbalized`. 확률을 읽지 못하면 균등 분포 → 첫 글자.
   - 다른 점: 고르는 범위를 Ω 에 든 선택지로 좁힌다 (프롬프트에도 그 선택지만 보인다). 모델은 의사 모델(`--model`)을 쓴다.
 - 지표: `accuracy`, `accuracy_dialogue_only`(같은 방식으로 대화만 보고 전체 선택지에서 고른 답), `mean_questions`, `omega_single_rate`, `within_omega_accuracy`(Ω 안에서 고른 케이스의 정답률), `stop_reasons`, `prediction_sources`.
 - `dialogues.jsonl` 추가 필드: `final_answer_mode`, `final_probs`(고른 범위 안의 선택지별 확률, `uot_single` 이면 null), `dialogue_only_probs`.
@@ -227,7 +227,7 @@ python run_voa_medqa.py --model llama-3.1-8b     # 로컬 모델 (아래 "로컬
 | sub_answer_llm | gpt-6-luna, temperature 0.0 | `--sub_answer_model`, `--sub_answer_temperature` |
 | reasoning.effort | none (세 모델 공통) | `--reasoning_effort` |
 | question_type | close | `--question_type close\|open` |
-| 확신도 정의 / 계산 방식 | close: switch_margin, open: max_prob / auto | `--confidence_metric`, `--confidence_mode` |
+| 확신도 정의 / 계산 방식 | close: switch_margin, open: max / 로컬 모델 + close 는 logit, 그 외 logprob | `--confidence_metric`, `--confidence_mode` |
 | 로컬 모델 | 쓰지 않음 (API) | `--model llama-3.1-8b\|qwen2.5-7b\|phi-3-small`, `--backend`, `--device`, `--dtype`, `--trust_remote_code`, `--seed` |
 
 ### question_type
@@ -266,24 +266,34 @@ EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 
 - **close** : 선택지를 보여 주고 글자로 답하게 한다. 답 글자 1토큰 위치의 `top_logprobs` 에서 선택지 글자에 해당하는 토큰의 확률을 모아 선택지 안에서 정규화한다 → `P(A~D | 정보)`. 예상 정답 = 확률이 가장 큰 선택지, confidence = 그 확률. `top_logprobs` 안에 없던 선택지는 확률 0 으로 두고 `missing_options` 에 적는다.
 - **open** : 선택지 없이 짧은 답(진단명 등)을 직접 쓰게 한다. 예상 정답 = 생성된 답. **confidence = 답 토큰들의 평균 확률 `exp(mean log p)`** (답 길이를 보정한 값). 답의 첫 줄만 쓰고 공백·문장부호만 있는 토큰은 뺀다. 답 전체 확률(`answer_prob`, 토큰 확률의 곱)과 첫 토큰 확률(`first_token_prob`)도 함께 기록한다.
 
+`--confidence_mode` 는 선택지별 confidence `c(k)` 를 정하고, `--confidence_metric` 은 t-1 → t 의 변화량(delta)을 계산하는 방식이다. 예상 정답은 어느 모드에서나 확률 `p` 가 가장 큰 선택지다.
+
+| `--confidence_mode` | 선택지별 confidence `c(k)` (close) | open | 모델 |
+|---|---|---|---|
+| `logit` (로컬 + close 기본) | 선택지 글자 토큰의 logit 만 softmax 한 `p(k)` (C-IP 방식) | 쓸 수 없음 | 로컬 |
+| `logprob` (그 외 기본) | 답 글자 토큰의 `top_logprobs` 를 모아 정규화한 `p(k)` | 답 토큰 평균 확률 | API · 로컬 |
+| `verbalized` | JSON 으로 말하게 한 확률을 정규화한 `p(k)` | JSON 으로 말한 답의 확률 | API · 로컬 |
+| `entropy` | `logit` 과 같은 `p(k)` 로 `c(k) = p(k)·log p(k)` (`-p·log p` 의 부호를 뒤집어 클수록 확신. 합 = `-H`) | 쓸 수 없음 | 로컬 |
+
 | `--confidence_metric` | close | open |
 |---|---|---|
-| `switch_margin` (close 기본) | 예상 정답이 같으면 `max_prob` 와 같음. 달라지면 `max P(·\|정보+qa) + [P(a*\|정보) - P(a*\|정보+qa)]` (`a*` = t-1 예상 정답) | 쓸 수 없음 |
-| `max_prob` (open 기본) | `max P(·\|정보+qa) - max P(·\|정보)` | 답 토큰 평균 확률의 차이 |
-| `prev_answer` | t-1 예상 정답 `a*` 를 고정: `P(a*\|정보+qa) - P(a*\|정보)` | 쓸 수 없음 (임의 문자열의 확률을 다시 구할 수 없음) |
-| `post_answer` | t 예상 정답 `â`(QA 를 더한 뒤의 예상 정답)를 고정: `P(â\|정보+qa) - P(â\|정보)` | 쓸 수 없음 |
-| `entropy` | 선택지 분포의 `H(before) - H(after)` (EIG 코드의 prior - posterior) | 답 토큰 위치별 `top_logprobs` 엔트로피 평균의 `before - after` |
+| `switch_margin` (close 기본) | 예상 정답이 같으면 `max` 와 같음. 달라지면 `c_after(â) + [c_before(a*) - c_after(a*)]` (`a*` = t-1 예상 정답, `â` = t 예상 정답) | 쓸 수 없음 |
+| `max` (open 기본) | `c_after(â) - c_before(a*)` (각 시점 예상 정답의 confidence) | 답 토큰 평균 확률(또는 verbalized 확률)의 차이 |
+| `mean` | `mean_k c_after(k) - mean_k c_before(k)`. **`entropy` 모드 전용** (= `[H(before) - H(after)] / 선택지 수`, 엔트로피 감소) | 쓸 수 없음 |
+
+`mean` 을 `logit` / `logprob` / `verbalized` 와 쓰면 실행 전에 오류가 난다: 이 모드들의 `c(k)` 는 합이 1 인 확률이라 평균이 항상 `1/선택지 수` 이고 delta 가 0 이다.
+`entropy` 모드의 `c(k) = p·log p` 는 `p = 1/e ≈ 0.37` 에서 가장 작고 `p → 0` 이나 `p → 1` 이면 0 으로 커진다. 그래서 `max` / `switch_margin` 에서는 확률이 0.25 → 0.37 로 오르면 confidence 가 내려가고, `a*` 의 확률이 0.45 → 0.08 로 떨어지면 "감소량" 이 음수가 된다. `mean` 은 엔트로피 그대로라 이 문제가 없다.
 
 `switch_margin` 은 t-1 시점 예상 정답 `a*` 와 QA 를 더한 뒤의 예상 정답 `â` 가 같은지에 따라 나눠 계산한다.
 
-- 같을 때: `delta = c(정보+qa) - c(정보)` (기존 값 그대로)
-- 다를 때: `delta = c(정보+qa) + [P(a*|정보) - P(a*|정보+qa)]`. 새 답의 확신도에 "QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양"을 더한 값이다. 예: A=1.00 → B=1.00(A=0.00) 이면 `max_prob` 는 0 이지만 `switch_margin` 은 1.00 + 1.00 = 2.00, A=1.00 → B=0.61(A=0.39) 이면 -0.39 가 아니라 0.61 + 0.61 = 1.22.
+- 같을 때: `delta = c(정보+qa) - c(정보)` (`max` 와 같음)
+- 다를 때: `delta = c(정보+qa) + [c(a*|정보) - c(a*|정보+qa)]`. 아래 예와 값 범위는 `c = p` 인 `logit` / `logprob` / `verbalized` 기준이다. 새 답의 확신도에 "QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양"을 더한 값이다. 예: A=1.00 → B=1.00(A=0.00) 이면 `max` 는 0 이지만 `switch_margin` 은 1.00 + 1.00 = 2.00, A=1.00 → B=0.61(A=0.39) 이면 -0.39 가 아니라 0.61 + 0.61 = 1.22.
 
 두 경우의 값 범위가 다르다. `c(정보) = P(a*|정보)` 이므로 다를 때의 delta 는 `c(정보)` 이상 2 이하이고, 같을 때의 delta 는 `1 - c(정보)` 이하다. 그래서 t-1 시점의 확신도가 0.5 를 넘으면 예상 정답을 바꾸는 후보가 유지하는 후보보다 항상 먼저 채택된다.
 
-후보마다 `answer_changed`, `prev_answer`(= `a*`), `prev_answer_confidence_after`(= `P(a*|정보+qa)`), `prev_answer_confidence_drop` 을 기록하고, 로그에는 `답 변경 'A'→'B'` 로 표시한다. open 은 임의 문자열 `a*` 의 확률을 다시 구할 수 없어 `max_prob` 를 쓰고 `answer_changed`(생성된 답 문자열 비교)만 기록한다.
+후보마다 `answer_changed`, `prev_answer`(= `a*`), `prev_answer_confidence_after`(= `c(a*|정보+qa)`), `prev_answer_confidence_drop` 을 기록하고, 로그에는 `답 변경 'A'→'B'` 로 표시한다. open 은 임의 문자열 `a*` 의 확률을 다시 구할 수 없어 `max` 를 쓰고 `answer_changed`(생성된 답 문자열 비교)만 기록한다.
 
-`max_prob` 는 두 시점의 예상 정답이 달라도 각자의 최대 확률을 비교한다. `prev_answer` / `post_answer` 는 EIS 참고 코드(`compute_prompt_influence`)처럼 **같은 토큰**의 확률을 prior 와 posterior 에서 비교한다.
+`max` 는 두 시점의 예상 정답이 달라도 각자의 confidence 를 비교한다. `entropy` 모드에서는 후보마다 `option_conf`(선택지별 `p·log p`)도 기록한다.
 어떤 지표로 고르든 후보마다 계산할 수 있는 지표의 값을 모두 `deltas` 에 기록하고, close 에서는 EIS 코드와 같은 값(`target_token` = t 예상 정답, `prob_before`, `prob_after`, `log_prob_gain`, `probability_ratio`)을 `target_gain` 에 기록한다. target 이 한쪽 `top_logprobs` 에 없으면 0 으로 계산하지 않고 `error` 로 남긴다.
 
 gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
@@ -292,7 +302,7 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 - 출력 토큰 한도를 3 으로 두었을 때 3토큰을 다 쓰고도 토큰 logprobs 가 오지 않았다. 지금은 한도를 16 으로 두고 선택지 글자가 나오는 첫 위치를 읽는다. 그래도 출력이 잘려 logprobs 가 비면 한도를 4배씩 늘려 다시 요청하고, 그 밖의 이유로 비면 같은 요청을 다시 보낸다 (합쳐서 3번). 끝내 받지 못하면 마지막 응답의 `finish_reason`, 내용, 사용 토큰 수를 `confidence_fallback_reason` 에 적는다.
 - 모델이 실제로 무엇을 돌려주는지는 `python check_logprobs.py` 로 볼 수 있다 (요청 5건: 출력 한도 1 / 3 / 16 / 없음, Responses API).
 
-`--confidence_mode auto`(기본)는 sub_answer_llm 이 로컬 모델이고 close 이면 `logit`(C-IP 방식, 아래 절)을 쓴다. 그 밖에는 `logprob` 방식을 쓰고, 모델이 `logprobs` 를 거부하면 `verbalized` 로 바꾼 뒤 로그와 `summary.json` 의 `confidence_mode_used`, `confidence_fallback_reason` 에 남긴다. `verbalized` 는 close 에서는 선택지별 확률을, open 에서는 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다 (open + verbalized 는 `max_prob` 만 가능). `logprob` 으로 고정하면 거부될 때 케이스가 오류로 기록된다.
+`--confidence_mode` 를 주지 않으면 sub_answer_llm 이 로컬 모델이고 close 이면 `logit`(C-IP 방식, 아래 절), 그 밖에는 `logprob` 을 쓴다. 실제로 쓴 방식은 `summary.json` 의 `confidence_mode_used` 에 남는다. `verbalized` 는 close 에서는 선택지별 확률을, open 에서는 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다. 모델이 `logprobs` 를 거부하면 자동으로 바꾸지 않고 케이스가 오류로 기록되므로, 그런 모델에는 `--confidence_mode verbalized` 를 직접 준다.
 모델이 `temperature` 를 거부해 빼고 호출한 경우에는 `summary.json` 의 `dropped_params` 에 역할별로 남는다.
 
 ### 결과 파일 (`results/voa_<question_type>_<metric>_<answer_type>_<model>_<시각>/`)
@@ -336,7 +346,7 @@ python run_voa_medqa.py --model phi-3-small --trust_remote_code
 
 temperature 는 VoA 설정(doctor 0.5, patient 0.0, sub_answer 0.0)을 그대로 쓴다. 0 이면 greedy, 0 보다 크면 그 온도로 표본 추출한다. C-IP 코드는 텍스트 생성에 `do_sample=True, temperature=0.7` 을 쓰므로, 그 설정에 맞추려면 `--doctor_temperature 0.7 --patient_temperature 0.7` 을 준다. 표본 추출할 때의 top_p, top_k, repetition_penalty 는 각 모델 `generation_config` 의 기본값을 따른다 (C-IP 코드도 같다).
 
-#### 확률 계산 (`--confidence_mode logit`, 로컬 모델 + close 의 기본)
+#### 확률 계산 (`--confidence_mode logit` / `entropy`, 로컬 모델 + close 의 기본은 `logit`)
 
 C-IP 공식 코드(`compute_posteriors`, `get_class_probs_from_logits`)와 같은 순서다.
 

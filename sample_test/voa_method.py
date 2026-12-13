@@ -24,13 +24,16 @@
 정답 확신도 (answer_confidence) — EIG / EIS 참고 코드의 get_log_probs 처럼 sub_answer_llm 의 logprobs 를 읽는다
   prior     = sub_answer 프롬프트 + 지금까지의 정보 + question          → 다음 토큰 분포 (t_before)
   posterior = sub_answer 프롬프트 + 지금까지의 정보 + 후보 QA + question → 다음 토큰 분포 (t_after)
-  close : sub_answer_llm 이 선택지를 보고 답 글자 1토큰을 낸다. 그 위치의 분포에서 선택지별 확률
-          P(A~D | 정보)를 만든다. 예상 정답 = 확률이 가장 큰 선택지, confidence = 그 확률
-            logit   (로컬 모델)  : C-IP 와 같은 방식. assistant 턴을 {"answer": " 로 시작시키고 다음 토큰의
-                                   전체 어휘 logit 에서 선택지 글자 토큰만 골라 softmax
-            logprob (API 모델)   : 응답의 top_logprobs 에 보이는 선택지 글자 토큰의 확률을 모아 정규화
+  close : sub_answer_llm 이 선택지를 보고 답 글자 1토큰을 낸다. 그 위치의 분포에서 선택지별 확률 p(A~D | 정보)를 만들고,
+          --confidence_mode 에 따라 선택지별 confidence c(k) 를 정한다 (option_conf).
+          예상 정답 = p 가 가장 큰 선택지, confidence = c(예상 정답)
+            logit      (로컬 모델) : C-IP 와 같은 방식. assistant 턴을 {"answer": " 로 시작시키고 다음 토큰의
+                                     전체 어휘 logit 에서 선택지 글자 토큰만 골라 softmax.            c(k) = p(k)
+            logprob               : 응답의 top_logprobs 에 보이는 선택지 글자 토큰의 확률을 모아 정규화. c(k) = p(k)
+            verbalized            : 선택지별 확률을 JSON 으로 말하게 하고 정규화.                      c(k) = p(k)
+            entropy    (로컬 모델) : logit 과 같은 p 를 쓰고 c(k) = p(k)·log p(k)  (≤ 0. 선택지 합 = -H)
   open  : sub_answer_llm 이 선택지 없이 짧은 답(진단명 등)을 쓴다. 예상 정답 = 생성된 답,
-          confidence = 답 토큰들의 평균 확률 exp(mean log p)  (답 길이를 보정한 값)
+          confidence = 답 토큰들의 평균 확률 exp(mean log p)  (답 길이를 보정한 값). 선택지별 confidence 는 없다
 """
 from __future__ import annotations
 
@@ -48,7 +51,9 @@ PARSE_RETRIES = 2                     # 의사 응답에서 질문을 못 읽었
 # 하나도 돌려주지 않았다 (2026-11-18 실행). 모델은 글자를 내고 멈추므로 한도를 늘려도 비용은 같다. 글자가 나오는 첫 위치를 쓴다.
 LOGPROB_MAX_TOKENS = 16
 OPEN_MAX_TOKENS = 32                  # open: 자유 서술 답의 최대 길이
-METRICS = ("switch_margin", "max_prob", "prev_answer", "post_answer", "entropy")
+METRICS = ("switch_margin", "max", "mean")                 # --confidence_metric: 확신도 변화량을 계산하는 방식
+MODES = ("logit", "logprob", "verbalized", "entropy")       # --confidence_mode: 선택지별 confidence 를 정하는 방식
+LOGIT_MODES = ("logit", "entropy")                          # 전체 logit 을 읽어야 하는 방식 (로컬 모델, close 전용)
 ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 answered_q 로 이월된다
                                       # (후보는 이 둘. --include_not_record 이면 그 턴의 not_recorded 질문도 후보)
 
@@ -67,15 +72,16 @@ class VoATask:
         # --include_not_record: not_recorded 응답을 받은 질문도 그 턴의 후보로 비교하고, 채택되면 정보에 넣는다 (이월은 안 함)
         self.include_not_record = bool(getattr(args, "include_not_record", False))
         self.patient_sources = list(args.patient_sources)
-        self.confidence_metric = args.confidence_metric  # switch_margin | max_prob | prev_answer | post_answer | entropy
-        # 확률을 읽는 방식. auto: 로컬 모델(전체 logit 을 읽을 수 있음) + close 이면 C-IP 방식 logit,
-        # 그 외에는 logprob 을 쓰고 모델이 거부하면 verbalized 로 넘어간다
+        self.confidence_metric = args.confidence_metric  # switch_margin | max | mean
+        # 선택지별 confidence 를 정하는 방식: logit | logprob | verbalized | entropy (run_voa_medqa.py 는 이 넷만 받는다).
+        # auto 는 test_all_info.py 용으로만 남겨 둔다: 로컬 모델 + close 이면 logit, 그 외에는 logprob 을 쓰고
+        # 모델이 거부하면 verbalized 로 넘어간다
         local = hasattr(sub_answer_llm, "class_token_probs")
         mode = args.confidence_mode
         if mode == "auto":
             mode = "logit" if (local and self.question_type == "close") else "logprob"
-        if mode == "logit" and not local:
-            raise ValueError("confidence_mode=logit 은 전체 logit 을 읽을 수 있는 로컬 모델(sub_answer_llm)에서만 쓸 수 있습니다")
+        if mode in LOGIT_MODES and not local:
+            raise ValueError(f"confidence_mode={mode} 는 전체 logit 을 읽을 수 있는 로컬 모델(sub_answer_llm)에서만 쓸 수 있습니다")
         self.auto_fallback = args.confidence_mode == "auto" and mode == "logprob"
         self.confidence_mode = mode                      # 실제로 쓰는 방식
         self.top_logprobs = args.top_logprobs
@@ -130,15 +136,19 @@ class VoATask:
 
 def unsupported_setting(question_type: str, metric: str, mode: str) -> Optional[str]:
     """계산할 수 없는 설정 조합이면 그 이유를 돌려준다 (가능하면 None)."""
-    if question_type == "open" and metric in ("switch_margin", "prev_answer", "post_answer"):
-        return (f"question_type=open 에서는 confidence_metric={metric} 를 쓸 수 없습니다: "
+    if question_type == "open" and metric == "switch_margin":
+        return ("question_type=open 에서는 confidence_metric=switch_margin 을 쓸 수 없습니다: "
                 "선택지가 없으면 한 시점의 예상 정답(임의의 문자열)의 확률을 다른 시점에서 다시 구할 수 없습니다.")
-    if question_type == "open" and mode == "logit":
-        return ("question_type=open 에서는 confidence_mode=logit 을 쓸 수 없습니다: "
-                "C-IP 방식은 선택지 글자 토큰의 logit 을 읽으므로 선택지가 필요합니다 (open 은 logprob 을 쓰세요).")
-    if question_type == "open" and metric == "entropy" and mode == "verbalized":
-        return ("question_type=open + confidence_mode=verbalized 에서는 confidence_metric=entropy 를 쓸 수 없습니다: "
-                "토큰 분포를 읽지 못합니다.")
+    if question_type == "open" and metric == "mean":
+        return ("question_type=open 에서는 confidence_metric=mean 을 쓸 수 없습니다: "
+                "선택지가 없어 선택지별 confidence 의 평균을 낼 수 없습니다.")
+    if question_type == "open" and mode in LOGIT_MODES:
+        return (f"question_type=open 에서는 confidence_mode={mode} 를 쓸 수 없습니다: "
+                "선택지 글자 토큰의 logit 을 읽으므로 선택지가 필요합니다 (open 은 logprob 이나 verbalized 를 쓰세요).")
+    if metric == "mean" and mode in ("logit", "logprob", "verbalized", "auto"):
+        return (f"confidence_metric=mean 은 confidence_mode={mode} 와 함께 쓸 수 없습니다: "
+                "선택지별 confidence 가 합 1 로 정규화된 확률이라 평균이 항상 1/선택지 수가 되어 변화량이 0 입니다. "
+                "mean 은 confidence_mode=entropy 와 함께 쓰세요 (평균 = -H / 선택지 수).")
     return None
 
 
@@ -280,8 +290,18 @@ def _make_option_conf(task: VoATask, mass: Dict[str, float], mode: str) -> dict:
         probs = {k: mass.get(k, 0.0) / total for k in letters}
     pred = max(letters, key=lambda k: probs[k])                    # 동률이면 앞 선택지
     return {"mode": mode, "pred": pred, "confidence": probs[pred], "entropy": compute_entropy(probs),
-            "probs": probs, "option_mass": total,
+            "probs": probs, "option_conf": dict(probs),            # 선택지별 confidence c(k). logit/logprob/verbalized 는 확률 그대로
+            "option_mass": total,
             "missing": [k for k in letters if mass.get(k, 0.0) <= 0]}   # top_logprobs 안에 없던 선택지 (확률 0 으로 둠)
+
+
+def _entropy_option_conf(conf: dict) -> dict:
+    """confidence_mode=entropy: logit 방식의 선택지 확률 p 로 선택지별 confidence c(k) = p(k)·log p(k) 를 만든다.
+
+    -p·log p 는 불확실성(엔트로피 항)이라 부호를 뒤집어 '클수록 확신' 이 되게 한다 (선택지 합 = -H, 각 값 ≤ 0).
+    예상 정답은 그대로 p 가 가장 큰 선택지이고, confidence = c(예상 정답)."""
+    oc = {k: (p * math.log(p) if p > 0 else 0.0) for k, p in conf["probs"].items()}
+    return dict(conf, mode="entropy", option_conf=oc, confidence=oc[conf["pred"]])
 
 
 def _close_logprob(task: VoATask, info, meta) -> dict:
@@ -407,12 +427,12 @@ def _open_logprob(task: VoATask, info, meta) -> dict:
     if not toks:
         task.notes.append("confidence(open): 답 토큰을 읽지 못함 → 확신도 0")
         return {"mode": "logprob", "pred": answer, "confidence": 0.0, "entropy": 0.0, "probs": None,
-                "answer_prob": 0.0, "first_token_prob": 0.0, "tokens": []}
+                "option_conf": None, "answer_prob": 0.0, "first_token_prob": 0.0, "tokens": []}
     logs = [math.log(max(pos["prob"], 1e-12)) for pos in toks]
     return {"mode": "logprob", "pred": answer,
             "confidence": math.exp(sum(logs) / len(logs)),
             "entropy": sum(compute_entropy(pos["top"]) for pos in toks) / len(toks),
-            "probs": None,
+            "probs": None, "option_conf": None,
             "answer_prob": math.exp(sum(logs)), "first_token_prob": toks[0]["prob"],
             "tokens": [(pos["token"], pos["prob"]) for pos in toks]}
 
@@ -437,15 +457,16 @@ def _open_verbalized(task: VoATask, info, meta) -> dict:
         task.notes.append("confidence(open): 확률을 읽지 못함 → 확신도 0")
         answer, prob = _first_line(rsp), 0.0
     return {"mode": "verbalized", "pred": answer, "confidence": prob, "entropy": None, "probs": None,
-            "answer_prob": None, "first_token_prob": None, "tokens": []}
+            "option_conf": None, "answer_prob": None, "first_token_prob": None, "tokens": []}
 
 
 def answer_confidence(task: VoATask, info) -> dict:
     """정보(초기 정보 + 질문/응답 목록)가 주어졌을 때 sub_answer_llm 의 예상 정답과 확신도.
 
-    공통 : "pred"(예상 정답), "confidence"(예상 정답의 확률), "entropy", "mode"(계산 방식)
-    close: "probs"({글자: 확률}), "option_mass"(정규화 전 선택지 글자에 실린 확률 합)
-    open : "probs"=None, "answer_prob", "first_token_prob", "tokens"([(토큰, 확률) ...])
+    공통 : "pred"(예상 정답), "confidence"(예상 정답의 confidence), "entropy"(선택지 분포의 엔트로피), "mode"(계산 방식)
+    close: "probs"({글자: 확률}), "option_conf"({글자: confidence}. entropy 모드만 확률과 다름),
+           "option_mass"(정규화 전 선택지 글자에 실린 확률 합)
+    open : "probs"=None, "option_conf"=None, "answer_prob", "first_token_prob", "tokens"([(토큰, 확률) ...])
     같은 정보에 대해서는 한 번만 계산한다 (턴 t 의 t_before = 턴 t-1 에서 채택된 질문의 t_after)."""
     key = tuple(info)
     if key in task._conf_cache:
@@ -454,6 +475,8 @@ def answer_confidence(task: VoATask, info) -> dict:
     conf = None
     if task.confidence_mode == "logit":
         conf = _close_logit(task, info, meta)
+    elif task.confidence_mode == "entropy":
+        conf = _entropy_option_conf(_close_logit(task, info, meta))
     elif task.confidence_mode == "logprob":
         try:
             conf = (_close_logprob if task.close else _open_logprob)(task, info, meta)
@@ -473,45 +496,42 @@ def answer_confidence(task: VoATask, info) -> dict:
 
 
 def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, float, float]:
-    """(t_before_confidence, t_after_confidence, delta_of_confidence).
+    """(t_before_confidence, t_after_confidence, delta_of_confidence).  c(k) = 선택지별 confidence (option_conf)
 
     switch_margin : 예상 정답이 같은지 달라졌는지에 따라 나눠 계산한다  (close 전용, 기본값)
-                    같음   → c(after) - c(before)
-                    달라짐 → c(after) + [P_before(a*) - P_after(a*)]                    (a* = t-1 시점 예상 정답)
+                    같음   → c_after(â) - c_before(a*)                                  (= max 와 같음)
+                    달라짐 → c_after(â) + [c_before(a*) - c_after(a*)]                  (a* = t-1 예상 정답, â = t 예상 정답)
                              즉 새 답의 확신도에, QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양을 더한 값.
-                             c(before) = P_before(a*) 이므로 c(after) + c(before) - P_after(a*) 와 같고,
-                             항상 c(before) 이상 2 이하다 (같음의 경우는 1 - c(before) 이하)
-    max_prob    : 각 시점 예상 정답의 확률  (close: 확률 최대 선택지의 확률, open: 답 토큰 평균 확률)
-    prev_answer : t-1 시점 예상 정답(before 의 예상 정답)을 고정하고 그 선택지의 확률  (close 전용)
-    post_answer : t 시점 예상 정답(after 의 예상 정답)을 고정하고 그 선택지의 확률     (close 전용)
-                  prev_answer / post_answer 는 EIS 참고 코드처럼 같은 토큰의 확률을 prior 와 posterior 에서 비교한다
-    entropy     : -H  →  delta = H(before) - H(after)   (EIG 참고 코드의 prior_entropy - posterior_entropy)
+                             logit/logprob/verbalized 에서는 항상 c_before(a*) 이상 2 이하다 (같음의 경우는 1 - c_before(a*) 이하)
+    max           : 각 시점 예상 정답의 confidence  c_after(â) - c_before(a*)
+                    (close: 선택지 글자 확률 (entropy 모드는 p·log p), open: 답 토큰 평균 확률 / verbalized 확률)
+    mean          : 선택지별 confidence 의 평균  mean_k c_after(k) - mean_k c_before(k)   (close + entropy 모드 전용)
+                    entropy 모드에서 평균 = -H / 선택지 수 이므로 delta = [H(before) - H(after)] / 선택지 수 (엔트로피 감소)
     계산할 수 없는 조합이면 ValueError."""
     if metric == "switch_margin":
-        if before["probs"] is None or after["probs"] is None:
-            raise ValueError("switch_margin 은 선택지 확률이 있을 때(close)만 계산할 수 있습니다")
+        if before["option_conf"] is None or after["option_conf"] is None:
+            raise ValueError("switch_margin 은 선택지별 confidence 가 있을 때(close)만 계산할 수 있습니다")
         b, a = before["confidence"], after["confidence"]
         if after["pred"] != before["pred"]:                        # 예상 정답이 달라짐: 새 답의 확신도 + t-1 예상 정답의 확신도 감소량
-            return b, a, a + (before["probs"][before["pred"]] - after["probs"][before["pred"]])
+            prev = before["pred"]
+            return b, a, a + (before["option_conf"][prev] - after["option_conf"][prev])
         return b, a, a - b
-    if metric == "max_prob":
+    if metric == "max":
         b, a = before["confidence"], after["confidence"]
-    elif metric in ("prev_answer", "post_answer"):
-        if before["probs"] is None or after["probs"] is None:
-            raise ValueError(f"{metric} 는 선택지 확률이 있을 때(close)만 계산할 수 있습니다")
-        target = before["pred"] if metric == "prev_answer" else after["pred"]
-        b, a = before["probs"][target], after["probs"][target]
-    elif metric == "entropy":
-        if before["entropy"] is None or after["entropy"] is None:
-            raise ValueError("entropy 는 토큰 분포가 있을 때만 계산할 수 있습니다")
-        b, a = -before["entropy"], -after["entropy"]
+    elif metric == "mean":
+        if before["option_conf"] is None or after["option_conf"] is None:
+            raise ValueError("mean 은 선택지별 confidence 가 있을 때(close)만 계산할 수 있습니다")
+        if before["mode"] != "entropy" or after["mode"] != "entropy":
+            raise ValueError("mean 은 confidence_mode=entropy 에서만 의미가 있습니다 (확률의 평균은 항상 1/선택지 수)")
+        b = sum(before["option_conf"].values()) / len(before["option_conf"])
+        a = sum(after["option_conf"].values()) / len(after["option_conf"])
     else:
         raise ValueError(f"unknown confidence_metric: {metric}")
     return b, a, a - b
 
 
 def all_deltas(before: dict, after: dict) -> Dict[str, Optional[float]]:
-    """세 지표의 delta. 계산할 수 없는 지표는 None."""
+    """모든 지표(METRICS)의 delta. 계산할 수 없는 지표는 None."""
     out: Dict[str, Optional[float]] = {}
     for m in METRICS:
         try:
@@ -529,12 +549,12 @@ def answer_changed(before: dict, after: dict) -> bool:
 
 
 def prev_answer_shift(before: dict, after: dict) -> Tuple[Optional[float], Optional[float]]:
-    """t-1 시점 예상 정답 a* 가 후보 QA 를 더한 정보에서 갖는 확신도와 그 감소량 (P_after(a*), P_before(a*) - P_after(a*)).
-    선택지 확률이 없으면(open) (None, None)."""
-    if before["probs"] is None or after["probs"] is None:
+    """t-1 시점 예상 정답 a* 가 후보 QA 를 더한 정보에서 갖는 확신도와 그 감소량 (c_after(a*), c_before(a*) - c_after(a*)).
+    switch_margin 이 쓰는 값과 같다 (c = 선택지별 confidence). 선택지별 confidence 가 없으면(open) (None, None)."""
+    if before["option_conf"] is None or after["option_conf"] is None:
         return None, None
     a = before["pred"]
-    return after["probs"][a], before["probs"][a] - after["probs"][a]
+    return after["option_conf"][a], before["option_conf"][a] - after["option_conf"][a]
 
 
 def target_token_gain(before: dict, after: dict) -> Optional[dict]:
@@ -611,7 +631,9 @@ def _conf_record(conf: dict, gold: str) -> dict:
                    option_mass=_r(conf["option_mass"]))
         if conf.get("missing"):
             rec["missing_options"] = list(conf["missing"])
-        if conf.get("class_logits") is not None:                   # logit 방식 (로컬 모델)
+        if conf["option_conf"] != conf["probs"]:                   # entropy 모드: 선택지별 confidence p·log p
+            rec["option_conf"] = {k: _r(v) for k, v in conf["option_conf"].items()}
+        if conf.get("class_logits") is not None:                   # logit / entropy 방식 (로컬 모델)
             rec["class_logits"] = {k: _r(v) for k, v in conf["class_logits"].items()}
             rec["class_ranks"] = dict(conf["class_ranks"])
     else:                                                          # open

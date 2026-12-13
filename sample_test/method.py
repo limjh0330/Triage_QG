@@ -253,10 +253,10 @@ FINAL_TOP_LOGPROBS = 5        # API 모델의 logprob 방식에서 읽는 후보
 class _VoAAnswerer:
     """voa_method.answer_confidence 에 VoATask 대신 넘기는 설정 묶음. 선택지를 letters 로 좁힌 케이스를 쓴다.
 
-    확률 계산 방식은 run_voa_medqa.py --confidence_mode auto 와 같다 (task.final_mode)
+    확률 계산 방식은 run_voa_medqa.py 의 기본 confidence_mode 와 같고, logprobs 거부 시 verbalized 로 바꾼다 (task.final_mode)
       로컬 모델 : logit   — C-IP 방식. 다음 토큰 logit 중 선택지 글자 토큰만 골라 softmax
       API 모델  : logprob — 답 글자 토큰의 top_logprobs. 모델이 logprobs 를 거부하면 verbalized 로 바꾼다"""
-    question_type, confidence_metric, close = "close", "max_prob", True
+    question_type, confidence_metric, close = "close", "max", True
 
     def __init__(self, task, letters):
         c = task.case

@@ -89,20 +89,23 @@ def parse_args():
                    help="질문을 이 개수만큼 채택하기 전에는 doctor_llm 의 답변(조기 종료)을 허용하지 않음")
 
     g = ap.add_argument_group("정답 확신도 (sub_answer_llm)")
-    g.add_argument("--confidence_metric",
-                   choices=["switch_margin", "max_prob", "prev_answer", "post_answer", "entropy"], default=None,
-                   help="기본: close 는 switch_margin, open 은 max_prob. "
-                        "switch_margin: 예상 정답이 t-1 과 같으면 max_prob 와 같고, 달라지면 "
+    g.add_argument("--confidence_metric", choices=["switch_margin", "max", "mean"], default=None,
+                   help="확신도 변화량(delta)을 계산하는 방식. delta 가 가장 큰 질문을 채택한다. "
+                        "기본: close 는 switch_margin, open 은 max. "
+                        "switch_margin: 예상 정답이 t-1 과 같으면 max 와 같고, 달라지면 "
                         "t 답의 확신도 + t-1 예상 정답의 확신도 감소량 (close 전용) / "
-                        "max_prob: 각 시점 예상 정답의 확률 (close: 선택지 글자 확률, open: 답 토큰 평균 확률) / "
-                        "prev_answer: t-1 예상 정답을 고정한 확률 / post_answer: t 예상 정답을 고정한 확률 "
-                        "(둘 다 close 전용, EIS 코드처럼 같은 토큰을 비교) / "
-                        "entropy: 엔트로피 감소 (EIG 식. close: 선택지 분포, open: 답 토큰 위치별 평균)")
-    g.add_argument("--confidence_mode", choices=["auto", "logit", "logprob", "verbalized"], default="auto",
-                   help="logit: C-IP 방식. assistant 턴을 {\"answer\": \" 로 시작시키고 선택지 글자 토큰의 logit 만 softmax "
+                        "max: 각 시점 예상 정답의 확신도 (close: 선택지 글자 확률, open: 답 토큰 평균 확률) / "
+                        "mean: 선택지별 confidence 평균의 t-1 → t 변화 (close + --confidence_mode entropy 전용. "
+                        "다른 모드는 확률 합이 1 이라 평균이 항상 1/선택지 수)")
+    g.add_argument("--confidence_mode", choices=["logit", "logprob", "verbalized", "entropy"], default=None,
+                   help="선택지별 confidence 를 정하는 방식. "
+                        "logit: C-IP 방식. assistant 턴을 {\"answer\": \" 로 시작시키고 선택지 글자 토큰의 logit 만 softmax "
                         "(로컬 모델, close 전용) / logprob: sub_answer_llm 답 토큰의 logprobs / "
                         "verbalized: 확률을 JSON 으로 말하게 함 / "
-                        "auto: 로컬 모델 + close 이면 logit, 그 외에는 logprob 을 쓰고 모델이 거부하면 verbalized 로 전환")
+                        "entropy: logit 과 같은 softmax 확률 p 로 선택지별 confidence = p·log p "
+                        "(-p·log p 의 부호를 뒤집어 클수록 확신. 로컬 모델, close 전용) / "
+                        "기본: sub_answer_llm 이 로컬 모델이고 close 이면 logit, 그 외에는 logprob "
+                        "(logprobs 를 거부하는 모델은 verbalized 를 직접 지정)")
     g.add_argument("--top_logprobs", type=int, default=5,
                    help="위치마다 읽을 상위 토큰 수. gpt-6-luna 는 5 까지 (모델 상한을 넘으면 상한으로 줄여 다시 요청)")
 
@@ -118,11 +121,12 @@ def parse_args():
                         "다음 턴으로 이월하지 않는다 (이월은 yes/no 질문만). tf 에서는 not_recorded 가 없어 효과 없음")
     args = ap.parse_args()
     if args.confidence_metric is None:
-        args.confidence_metric = "switch_margin" if args.question_type == "close" else "max_prob"
-    from voa_method import unsupported_setting
-    problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
-    if problem:
-        ap.error(problem)
+        args.confidence_metric = "switch_margin" if args.question_type == "close" else "max"
+    if args.confidence_mode is not None:                      # 기본값은 모델을 알아야 정해지므로 main 에서 고른다
+        from voa_method import unsupported_setting
+        problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
+        if problem:
+            ap.error(problem)
     return args
 
 
@@ -169,7 +173,14 @@ def main():
     import hf_client
     is_local = lambda m: args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(m))
     model_tag = hf_client.short_name(model) if is_local(model) else model      # 폴더 이름에 '/' 가 들어가지 않게
-    exp = args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
+    if args.confidence_mode is None:                          # 기본: 로컬 sub_answer_llm + close 이면 logit, 그 외에는 logprob
+        local_sub = not args.mock and is_local(sub_answer_model)
+        args.confidence_mode = "logit" if (local_sub and args.question_type == "close") else "logprob"
+        from voa_method import unsupported_setting
+        problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
+        if problem:
+            raise SystemExit(f"설정 오류: {problem}")
+    exp =args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
                             f"{'inclNR_' if args.include_not_record else ''}{'mock' if args.mock else model_tag}")
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -226,7 +237,7 @@ def main():
         f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
         f"answer_type={args.answer_type} confidence={args.confidence_metric}/{task.confidence_mode}"
         + (" include_not_record=True" if args.include_not_record else ""))
-    if task.confidence_mode == "logit" and cases:             # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
+    if task.confidence_mode in ("logit", "entropy") and cases:   # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
         import voa_prompts
         ids = {k: sub_answer.shared.class_token_id(voa_prompts.CIP_ANSWER_PREFILL, k) for k in cases[0]["options"]}
         log(f"[hf] C-IP 방식 확률: prefill {voa_prompts.CIP_ANSWER_PREFILL!r} 뒤 선택지 글자 토큰 id {ids}")
@@ -258,7 +269,7 @@ def main():
                "backend": backends,
                "reasoning_effort": effort, "method": "value_of_answer",
                "question_type": args.question_type, "confidence_metric": args.confidence_metric,
-               "confidence_mode_used": task.confidence_mode, "confidence_fallback_reason": task.fallback_reason,
+               "confidence_mode_used": task.confidence_mode,
                # 실제로 쓴 top_logprobs (모델 상한에 걸리면 줄어듦), 토큰 logprobs 를 받으려고 늘린 출력 토큰 한도 (0 = 늘리지 않음)
                "top_logprobs_used": min(args.top_logprobs, getattr(sub_answer, "max_top_logprobs", None) or args.top_logprobs),
                "logprob_min_tokens": getattr(sub_answer, "logprob_min_tokens", 0),
@@ -273,8 +284,6 @@ def main():
     for k, v in summary.items():
         if k not in skip:
             log(f"{k:>34}: {v}")
-    if task.fallback_reason:
-        log("[주의] sub_answer_llm 이 logprobs 를 받지 않아 확신도를 verbalized(JSON 확률) 방식으로 계산했습니다.")
     if dropped:
         log(f"[주의] 모델이 거부해 빼고 호출한 파라미터: {dropped}")
     log(f"결과 폴더: {run_dir}")

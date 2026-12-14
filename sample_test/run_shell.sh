@@ -20,7 +20,7 @@
 # 데이터셋 (-d / --data): medqa_data.py 의 짧은 이름 또는 파일 경로. 공백으로 여러 개를 주면 차례로 돈다.
 #   sample8, medqa_dev, medqa_dig, mediq_dev, mediq_test, triage_test, triage_train, triage_all, mietic, mimic
 # 실험 (-e): all_info = test_all_info.py (context 전체 → 최종 답, 기초 성능) / voa = run_voa_medqa.py / uot = run_uot_medqa.py
-# 모델 (-m): API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small), Hugging Face id, 모델 폴더.
+# 모델 (-m): API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small, qwen3.5-9b), Hugging Face id, 모델 폴더.
 #   phi-3-small 에는 --trust_remote_code 를 자동으로 붙이고, 필요한 패키지(einops, tiktoken)가 없으면
 #   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: pip install -r requirements-local.txt).
 #

@@ -105,7 +105,7 @@ def parse_args():
     g = ap.add_argument_group("model")
     g.add_argument("--model", default="llama-3.1-8b",
                    help="predictor(사후확률) + 질문 후보 생성 모델. 전체 어휘 logit 이 필요해 로컬 모델만: 별칭(llama-3.1-8b, "
-                        "qwen2.5-7b, phi-3-small), Hugging Face id(org/name) 또는 모델 폴더. 기본은 논문 본문 모델")
+                        "qwen2.5-7b, phi-3-small, qwen3.5-9b), Hugging Face id(org/name) 또는 모델 폴더. 기본은 논문 본문 모델")
     g.add_argument("--patient_model", default=None,
                    help="환자(query answerer) 모델. 기본은 --model 과 같음 (C-IP 와 같음). API 모델도 가능")
     g.add_argument("--reasoning_effort", default=None, help="API 환자 모델: 기본 UOT_REASONING_EFFORT 또는 none")

@@ -48,7 +48,7 @@ def fmt(d, nd=4) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="로컬 모델의 C-IP 방식 확률 점검")
-    ap.add_argument("--model", required=True, help="별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small), Hugging Face id, 또는 모델 폴더")
+    ap.add_argument("--model", required=True, help="별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small, qwen3.5-9b), Hugging Face id, 또는 모델 폴더")
     ap.add_argument("--data", default=None)
     ap.add_argument("--case", type=int, default=0, help="몇 번째 케이스로 볼지 (0부터)")
     ap.add_argument("--device", default=None)

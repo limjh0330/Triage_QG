@@ -31,7 +31,8 @@
                                      전체 어휘 logit 에서 선택지 글자 토큰만 골라 softmax.            c(k) = p(k)
             logprob               : 응답의 top_logprobs 에 보이는 선택지 글자 토큰의 확률을 모아 정규화. c(k) = p(k)
             verbalized            : 선택지별 확률을 JSON 으로 말하게 하고 정규화.                      c(k) = p(k)
-            entropy    (로컬 모델) : logit 과 같은 p 를 쓰고 c(k) = p(k)·log p(k)  (≤ 0. 선택지 합 = -H)
+            entropy               : 로컬 모델은 logit, API 모델은 logprob 과 같은 p 를 쓰고
+                                     c(k) = p(k)·log p(k)  (≤ 0. 선택지 합 = -H)
   open  : sub_answer_llm 이 선택지 없이 짧은 답(진단명 등)을 쓴다. 예상 정답 = 생성된 답,
           confidence = 답 토큰들의 평균 확률 exp(mean log p)  (답 길이를 보정한 값). 선택지별 confidence 는 없다
 """
@@ -53,7 +54,7 @@ LOGPROB_MAX_TOKENS = 16
 OPEN_MAX_TOKENS = 32                  # open: 자유 서술 답의 최대 길이
 METRICS = ("switch_margin", "max", "mean")                 # --confidence_metric: 확신도 변화량을 계산하는 방식
 MODES = ("logit", "logprob", "verbalized", "entropy")       # --confidence_mode: 선택지별 confidence 를 정하는 방식
-LOGIT_MODES = ("logit", "entropy")                          # 전체 logit 을 읽어야 하는 방식 (로컬 모델, close 전용)
+OPTION_MODES = ("logit", "entropy")                         # 선택지 글자의 확률이 있어야 하는 방식 (close 전용)
 ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 answered_q 로 이월된다
                                       # (후보는 이 둘. --include_not_record 이면 그 턴의 not_recorded 질문도 후보)
 
@@ -80,8 +81,10 @@ class VoATask:
         mode = args.confidence_mode
         if mode == "auto":
             mode = "logit" if (local and self.question_type == "close") else "logprob"
-        if mode in LOGIT_MODES and not local:
-            raise ValueError(f"confidence_mode={mode} 는 전체 logit 을 읽을 수 있는 로컬 모델(sub_answer_llm)에서만 쓸 수 있습니다")
+        if mode == "logit" and not local:
+            raise ValueError("confidence_mode=logit 은 전체 logit 을 읽을 수 있는 로컬 모델(sub_answer_llm)에서만 쓸 수 있습니다")
+        # entropy 모드에서 선택지 확률 p 를 읽는 방식: 로컬 모델은 logit (C-IP), API 모델은 답 글자 토큰의 logprob
+        self.entropy_source = "logit" if local else "logprob"
         self.auto_fallback = args.confidence_mode == "auto" and mode == "logprob"
         self.confidence_mode = mode                      # 실제로 쓰는 방식
         self.top_logprobs = args.top_logprobs
@@ -142,9 +145,9 @@ def unsupported_setting(question_type: str, metric: str, mode: str) -> Optional[
     if question_type == "open" and metric == "mean":
         return ("question_type=open 에서는 confidence_metric=mean 을 쓸 수 없습니다: "
                 "선택지가 없어 선택지별 confidence 의 평균을 낼 수 없습니다.")
-    if question_type == "open" and mode in LOGIT_MODES:
+    if question_type == "open" and mode in OPTION_MODES:
         return (f"question_type=open 에서는 confidence_mode={mode} 를 쓸 수 없습니다: "
-                "선택지 글자 토큰의 logit 을 읽으므로 선택지가 필요합니다 (open 은 logprob 이나 verbalized 를 쓰세요).")
+                "선택지 글자의 확률을 읽으므로 선택지가 필요합니다 (open 은 logprob 이나 verbalized 를 쓰세요).")
     if metric == "mean" and mode in ("logit", "logprob", "verbalized", "auto"):
         return (f"confidence_metric=mean 은 confidence_mode={mode} 와 함께 쓸 수 없습니다: "
                 "선택지별 confidence 가 합 1 로 정규화된 확률이라 평균이 항상 1/선택지 수가 되어 변화량이 0 입니다. "
@@ -296,12 +299,14 @@ def _make_option_conf(task: VoATask, mass: Dict[str, float], mode: str) -> dict:
 
 
 def _entropy_option_conf(conf: dict) -> dict:
-    """confidence_mode=entropy: logit 방식의 선택지 확률 p 로 선택지별 confidence c(k) = p(k)·log p(k) 를 만든다.
+    """confidence_mode=entropy: 선택지 확률 p 로 선택지별 confidence c(k) = p(k)·log p(k) 를 만든다.
 
+    p 는 로컬 모델이면 logit 방식(_close_logit), API 모델이면 logprob 방식(_close_logprob)의 선택지 확률이다
+    (prob_source 에 남긴다. logprob 은 top_logprobs 에 없던 선택지가 p = 0 → c = 0).
     -p·log p 는 불확실성(엔트로피 항)이라 부호를 뒤집어 '클수록 확신' 이 되게 한다 (선택지 합 = -H, 각 값 ≤ 0).
     예상 정답은 그대로 p 가 가장 큰 선택지이고, confidence = c(예상 정답)."""
     oc = {k: (p * math.log(p) if p > 0 else 0.0) for k, p in conf["probs"].items()}
-    return dict(conf, mode="entropy", option_conf=oc, confidence=oc[conf["pred"]])
+    return dict(conf, mode="entropy", prob_source=conf["mode"], option_conf=oc, confidence=oc[conf["pred"]])
 
 
 def _close_logprob(task: VoATask, info, meta) -> dict:
@@ -475,8 +480,9 @@ def answer_confidence(task: VoATask, info) -> dict:
     conf = None
     if task.confidence_mode == "logit":
         conf = _close_logit(task, info, meta)
-    elif task.confidence_mode == "entropy":
-        conf = _entropy_option_conf(_close_logit(task, info, meta))
+    elif task.confidence_mode == "entropy":                       # p: 로컬 모델은 logit, API 모델은 logprob
+        base = _close_logit if task.entropy_source == "logit" else _close_logprob
+        conf = _entropy_option_conf(base(task, info, meta))
     elif task.confidence_mode == "logprob":
         try:
             conf = (_close_logprob if task.close else _open_logprob)(task, info, meta)
@@ -633,6 +639,8 @@ def _conf_record(conf: dict, gold: str) -> dict:
             rec["missing_options"] = list(conf["missing"])
         if conf["option_conf"] != conf["probs"]:                   # entropy 모드: 선택지별 confidence p·log p
             rec["option_conf"] = {k: _r(v) for k, v in conf["option_conf"].items()}
+        if conf.get("prob_source"):                                # entropy 모드: p 를 읽은 방식 (logit | logprob)
+            rec["prob_source"] = conf["prob_source"]
         if conf.get("class_logits") is not None:                   # logit / entropy 방식 (로컬 모델)
             rec["class_logits"] = {k: _r(v) for k, v in conf["class_logits"].items()}
             rec["class_ranks"] = dict(conf["class_ranks"])

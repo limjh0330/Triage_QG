@@ -228,7 +228,7 @@ python run_voa_medqa.py --model llama-3.1-8b     # 로컬 모델 (아래 "로컬
 | reasoning.effort | none (세 모델 공통) | `--reasoning_effort` |
 | question_type | close | `--question_type close\|open` |
 | 확신도 정의 / 계산 방식 | close: switch_margin, open: max / 로컬 모델 + close 는 logit, 그 외 logprob | `--confidence_metric`, `--confidence_mode` |
-| 로컬 모델 | 쓰지 않음 (API) | `--model llama-3.1-8b\|qwen2.5-7b\|phi-3-small`, `--backend`, `--device`, `--dtype`, `--trust_remote_code`, `--seed` |
+| 로컬 모델 | 쓰지 않음 (API) | `--model llama-3.1-8b\|qwen2.5-7b\|phi-3-small\|qwen3.5-9b`, `--backend`, `--device`, `--dtype`, `--trust_remote_code`, `--seed` |
 
 ### question_type
 
@@ -273,7 +273,7 @@ EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 
 | `logit` (로컬 + close 기본) | 선택지 글자 토큰의 logit 만 softmax 한 `p(k)` (C-IP 방식) | 쓸 수 없음 | 로컬 |
 | `logprob` (그 외 기본) | 답 글자 토큰의 `top_logprobs` 를 모아 정규화한 `p(k)` | 답 토큰 평균 확률 | API · 로컬 |
 | `verbalized` | JSON 으로 말하게 한 확률을 정규화한 `p(k)` | JSON 으로 말한 답의 확률 | API · 로컬 |
-| `entropy` | `logit` 과 같은 `p(k)` 로 `c(k) = p(k)·log p(k)` (`-p·log p` 의 부호를 뒤집어 클수록 확신. 합 = `-H`) | 쓸 수 없음 | 로컬 |
+| `entropy` | 로컬 모델은 `logit`, API 모델은 `logprob` 과 같은 `p(k)` 로 `c(k) = p(k)·log p(k)` (`-p·log p` 의 부호를 뒤집어 클수록 확신. 합 = `-H`). `top_logprobs` 에 없던 선택지는 `p = 0 → c = 0`. 어느 쪽을 썼는지는 후보별 `prob_source` 와 `summary.json` 의 `entropy_prob_source` 에 남는다 | 쓸 수 없음 | API · 로컬 |
 
 | `--confidence_metric` | close | open |
 |---|---|---|
@@ -325,6 +325,7 @@ python check_local_probs.py --model llama-3.1-8b                     # 처음 �
 python run_voa_medqa.py --model llama-3.1-8b
 python run_voa_medqa.py --model qwen2.5-7b
 python run_voa_medqa.py --model phi-3-small --trust_remote_code
+python run_voa_medqa.py --model qwen3.5-9b
 ```
 
 | 별칭 | Hugging Face id | 비고 |
@@ -332,6 +333,7 @@ python run_voa_medqa.py --model phi-3-small --trust_remote_code
 | `llama-3.1-8b` | `meta-llama/Meta-Llama-3.1-8B-Instruct` | 접근 승인이 필요한 저장소다. 승인 뒤 `huggingface-cli login` |
 | `qwen2.5-7b` | `Qwen/Qwen2.5-7B-Instruct` | |
 | `phi-3-small` | `microsoft/Phi-3-small-128k-instruct` | 모델 저장소의 코드를 실행해야 하므로 `--trust_remote_code` 가 필요하다. 토크나이저가 tiktoken 을 쓴다 |
+| `qwen3.5-9b` (`qwen-3.5-9b`) | `Qwen/Qwen3.5-9B` | C-IP 논문 밖의 추가 모델. qwen3_5 를 아는 transformers 5.x 가 필요하다. 비전 인코더가 붙은 체크포인트지만 텍스트 부분만 올린다. 기본이 thinking 모드라 `enable_thinking=False` 로 끄고 쓴다 (빈 `<think></think>` 뒤에서 바로 답함). 저장소에 `generation_config.json` 이 없어 `<\|im_end\|>` 에서 멈추도록 eos 를 더한다. 선형 어텐션 층용 `flash-linear-attention`, `causal-conv1d` 가 없으면 느린 torch 구현을 쓴다 |
 
 별칭 대신 Hugging Face id(`org/name`)나 내려받은 모델 폴더 경로를 줘도 된다. 이름에 `/` 가 없고 별칭도 아니면 API 모델로 본다 (`--backend hf` 로 강제할 수 있다).
 
@@ -346,7 +348,7 @@ python run_voa_medqa.py --model phi-3-small --trust_remote_code
 
 temperature 는 VoA 설정(doctor 0.5, patient 0.0, sub_answer 0.0)을 그대로 쓴다. 0 이면 greedy, 0 보다 크면 그 온도로 표본 추출한다. C-IP 코드는 텍스트 생성에 `do_sample=True, temperature=0.7` 을 쓰므로, 그 설정에 맞추려면 `--doctor_temperature 0.7 --patient_temperature 0.7` 을 준다. 표본 추출할 때의 top_p, top_k, repetition_penalty 는 각 모델 `generation_config` 의 기본값을 따른다 (C-IP 코드도 같다).
 
-#### 확률 계산 (`--confidence_mode logit` / `entropy`, 로컬 모델 + close 의 기본은 `logit`)
+#### 확률 계산 (`--confidence_mode logit`, 로컬 모델의 `entropy`. 로컬 모델 + close 의 기본은 `logit`)
 
 C-IP 공식 코드(`compute_posteriors`, `get_class_probs_from_logits`)와 같은 순서다.
 

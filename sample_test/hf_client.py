@@ -1,4 +1,4 @@
-"""로컬 transformers 모델 호출기 (Llama-3.1-8B / Qwen2.5-7B / Phi-3-small 등).
+"""로컬 transformers 모델 호출기 (Llama-3.1-8B / Qwen2.5-7B / Phi-3-small / Qwen3.5-9B 등).
 
 ``LLMClient`` 와 같은 인터페이스(``chat``, ``chat_logprobs``, ``start_case``, ``stats``)에 더해,
 C-IP(Conformal Information Pursuit, NeurIPS 2025) 공식 코드와 같은 방식으로 확률을 구하는
@@ -14,6 +14,17 @@ C-IP 의 확률 계산 (공식 코드 ``compute_posteriors`` / ``get_class_probs
   잘라 내는 것(Llama ``<|eot_id|>``, Qwen ``<|im_end|>\\n``, Phi-3-small ``<|end|>\\n<|endoftext|>``)과 같은 결과다.
 
 세 역할(doctor / patient / sub_answer)이 같은 모델 id 를 쓰면 모델은 한 번만 올리고 공유한다 (C-IP 와 같음).
+
+Qwen3.5-9B (Qwen/Qwen3.5-9B)
+  - 비전 인코더가 붙은 모델(Qwen3_5ForConditionalGeneration)이지만 AutoModelForCausalLM 으로 부르면 transformers 가
+    텍스트 부분(Qwen3_5ForCausalLM)만 올린다 (비전 가중치는 버림). qwen3_5 를 아는 transformers(5.x)가 필요하다.
+  - 기본이 thinking 모드라 chat template 이 assistant 턴을 '<think>\n' 으로 연다. chat template 이 enable_thinking 을
+    받는 모델은 enable_thinking=False 로 렌더링해 빈 '<think>\n\n</think>\n\n' 뒤에서 바로 답하게 한다
+    (prefill 이 있는 C-IP 방식도 같은 빈 블록 뒤에 prefill 이 붙는다).
+  - 저장소에 generation_config.json 이 없어 모델 설정의 eos 가 <|endoftext|> 뿐이다. 턴 끝 토큰(<|im_end|>)에서
+    생성을 멈추도록 토크나이저의 eos 를 eos_token_id 에 더한다.
+  - 24/32 층이 Gated DeltaNet(선형 어텐션)이고 그 캐시는 crop 이 없어, continuation_logprobs 는 문자열마다 전체를 다시
+    계산한다. flash-linear-attention, causal-conv1d 가 없으면 transformers 가 느린 torch 구현을 쓴다 (경고가 나옴).
 
 배치 생성 (``HFModel.enable_batching``)
   여러 스레드가 동시에 ``HFChatClient.chat()`` 을 부르면 그 요청들을 모아 왼쪽 패딩한 배치 하나로 ``generate`` 한다.
@@ -37,6 +48,8 @@ MODEL_ALIASES = {
     "llama-3.1-8b": "meta-llama/Meta-Llama-3.1-8B-Instruct",
     "qwen2.5-7b": "Qwen/Qwen2.5-7B-Instruct",
     "phi-3-small": "microsoft/Phi-3-small-128k-instruct",
+    "qwen3.5-9b": "Qwen/Qwen3.5-9B",                 # C-IP 논문 밖의 추가 모델 (thinking 은 끄고 씀)
+    "qwen-3.5-9b": "Qwen/Qwen3.5-9B",
 }
 _NEEDS_REMOTE_CODE = ("phi-3-small",)        # 모델 저장소의 코드를 실행해야 불러올 수 있는 모델 (이름 일부)
 
@@ -101,6 +114,7 @@ class HFModel:
         self._stop_ids: Optional[set] = None
         self._lock = threading.RLock()        # 모델·토크나이저를 한 번에 한 스레드만 쓰도록
         self.batcher: Optional["_Batcher"] = None
+        self.missing_keys: List[str] = []      # 불러올 때 체크포인트에 없어 무작위로 초기화된 가중치
         if model is not None:
             self.device = str(next(model.parameters()).device)
 
@@ -117,6 +131,14 @@ class HFModel:
         if any(key in self.name.lower() for key in _NEEDS_REMOTE_CODE) and not self.trust_remote_code:
             raise SystemExit(f"{self.name} 은 모델 저장소에 든 코드를 실행해야 불러올 수 있습니다. "
                              "내용을 확인한 뒤 --trust_remote_code 를 붙여 다시 실행하세요 (tiktoken 패키지도 필요).")
+        try:                                   # transformers 가 모델 구조를 모르면 (예: 오래된 버전에 qwen3_5) 바로 알린다
+            from transformers import AutoConfig
+            AutoConfig.from_pretrained(self.name, trust_remote_code=self.trust_remote_code)
+        except (ValueError, KeyError) as exc:
+            if "does not recognize this architecture" in str(exc) or "model type" in str(exc):
+                raise SystemExit(f"설치된 transformers 가 {self.name} 의 모델 구조를 모릅니다. "
+                                 f"transformers 를 올려 주세요 (pip install -U transformers):\n  {exc}") from exc
+            raise
         sharded = self.device_arg == "auto"
         dev = _pick_device(None if sharded else self.device_arg)
         dtype = _pick_dtype(self.dtype_arg, dev)
@@ -139,13 +161,22 @@ class HFModel:
                 else {"torch_dtype": dtype}
             )
 
-            model = AutoModelForCausalLM.from_pretrained(
+            model, info = AutoModelForCausalLM.from_pretrained(
                 self.name,
+                output_loading_info=True,
                 **dtype_kwargs,
                 **kw
             )
         except TypeError:                      # 오래된 transformers 는 torch_dtype 이름을 쓴다
-            model = AutoModelForCausalLM.from_pretrained(self.name, torch_dtype=dtype, **kw)
+            model, info = AutoModelForCausalLM.from_pretrained(self.name, torch_dtype=dtype, output_loading_info=True,
+                                                               **kw)
+        # 체크포인트에서 찾지 못한 가중치는 무작위로 초기화된다 (오류 없이 실행되지만 결과가 의미 없음).
+        # 예: Qwen3.5 처럼 비전 모델 체크포인트에서 텍스트 부분만 올릴 때 가중치 이름 변환이 맞지 않는 transformers 버전
+        missing = sorted(map(str, (info or {}).get("missing_keys") or []))
+        if missing:
+            print(f"[HF] 경고: {self.name} 의 가중치 {len(missing)}개를 체크포인트에서 찾지 못해 무작위로 초기화했습니다 "
+                  f"(예: {missing[:3]}). transformers 버전을 확인하세요.", flush=True)
+        self.missing_keys = missing
         if not sharded:
             model.to(dev)
         model.eval()
@@ -154,24 +185,32 @@ class HFModel:
         return self
 
     # ------------------------------------------------------------------ 프롬프트
+    def template_kwargs(self) -> Dict[str, Any]:
+        """chat template 에 넘길 추가 인자. thinking 모드가 있는 모델(Qwen3.5 등)은 끈다: chat template 이
+        enable_thinking 을 받으면 False 를 넘긴다. 다른 모델은 빈 dict (렌더링 결과가 그대로)."""
+        tmpl = getattr(self.tokenizer, "chat_template", None)
+        text = tmpl if isinstance(tmpl, str) else json.dumps(tmpl, default=str) if tmpl else ""
+        return {"enable_thinking": False} if "enable_thinking" in text else {}
+
     def render(self, messages: List[Dict[str, str]], prefill: Optional[str] = None) -> str:
         """chat template 을 적용한 프롬프트 문자열.
 
         prefill 이 없으면 assistant 턴의 머리말까지 (모델이 새 턴을 시작).
         prefill 이 있으면 assistant 턴을 prefill 로 시작하고 닫지 않는다 (모델이 이어 쓴다)."""
         tok = self.tokenizer
+        kw = self.template_kwargs()            # Qwen3.5 등: thinking 끔 (빈 <think></think> 뒤에서 답함)
         if prefill is None:
-            return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kw)
         msgs = list(messages) + [{"role": "assistant", "content": prefill}]
         text = None
         try:
             text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False,
-                                           continue_final_message=True)
+                                           continue_final_message=True, **kw)
         except (TypeError, ValueError):
             text = None
         if not isinstance(text, str) or not text.endswith(prefill):
             # C-IP 공식 코드와 같은 처리: 닫힌 턴으로 렌더링한 뒤 prefill 뒤에 붙은 턴 종료 문자열을 잘라 낸다
-            full = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+            full = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False, **kw)
             cut = full.rfind(prefill)
             if cut < 0:
                 raise RuntimeError(f"{self.name}: chat template 결과에서 prefill 을 찾지 못했습니다")
@@ -224,8 +263,20 @@ class HFModel:
             logits = [step[0].float().cpu() for step in out.logits] if want_logits else None
         return new_ids, logits, n_prompt
 
+    def _extra_eos(self) -> Optional[List[int]]:
+        """모델 설정의 eos 에 토크나이저의 eos(턴 끝 토큰)가 없으면 둘을 합친 목록, 이미 있으면 None (설정 그대로).
+        Qwen3.5-9B 는 generation_config.json 이 없어 eos 가 <|endoftext|> 뿐이라, 이대로면 <|im_end|> 뒤로도
+        max_new_tokens 까지 생성한다 (내용은 _content_ids 가 잘라 내지만 시간이 든다)."""
+        eos = getattr(getattr(self.model, "generation_config", None), "eos_token_id", None)
+        ids = [eos] if isinstance(eos, int) else [int(e) for e in (eos or [])]
+        t = getattr(self.tokenizer, "eos_token_id", None)
+        return ids + [int(t)] if (t is not None and int(t) not in ids) else None
+
     def _gen_kwargs(self, max_new_tokens: int, temperature: Optional[float]) -> Dict[str, Any]:
         kw: Dict[str, Any] = {"max_new_tokens": int(max_new_tokens), "pad_token_id": self.tokenizer.pad_token_id}
+        eos = self._extra_eos()
+        if eos:
+            kw["eos_token_id"] = eos
         if temperature and temperature > 0:
             kw.update(do_sample=True, temperature=float(temperature))
         else:

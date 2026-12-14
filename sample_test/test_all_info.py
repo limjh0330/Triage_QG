@@ -65,7 +65,7 @@ def parse_args():
     g = ap.add_argument_group("model (run_voa_medqa.py 의 sub_answer_llm 설정과 같음)")
     g.add_argument("--model", default=None,
                    help="답변 모델. 기본 VOA_SUB_ANSWER_MODEL, UOT_MODEL 또는 gpt-6-luna. 로컬 모델은 별칭(llama-3.1-8b, "
-                        "qwen2.5-7b, phi-3-small), Hugging Face id(org/name) 또는 모델 폴더")
+                        "qwen2.5-7b, phi-3-small, qwen3.5-9b), Hugging Face id(org/name) 또는 모델 폴더")
     g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
     g.add_argument("--temperature", type=float, default=0.0)
     g.add_argument("--max_calls_per_case", type=int, default=20)

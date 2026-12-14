@@ -50,7 +50,7 @@ def parse_args():
     g = ap.add_argument_group("model")
     g.add_argument("--model", default=None,
                    help="의사 모델. 기본 UOT_MODEL 또는 gpt-6-luna. 로컬 모델은 별칭(llama-3.1-8b, qwen2.5-7b, "
-                        "phi-3-small), Hugging Face id(org/name) 또는 모델 폴더")
+                        "phi-3-small, qwen3.5-9b), Hugging Face id(org/name) 또는 모델 폴더")
     g.add_argument("--patient_model", default=None, help="환자 모델. 기본은 --model 과 같음")
     g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
     g.add_argument("--temperature", type=float, default=0.0)

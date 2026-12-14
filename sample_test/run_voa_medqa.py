@@ -58,7 +58,7 @@ def parse_args():
     g = ap.add_argument_group("model")
     g.add_argument("--model", default=None,
                    help="doctor_llm 모델. 기본 UOT_MODEL 또는 gpt-6-luna. 로컬 모델은 별칭(llama-3.1-8b, qwen2.5-7b, "
-                        "phi-3-small), Hugging Face id(org/name) 또는 모델 폴더")
+                        "phi-3-small, qwen3.5-9b), Hugging Face id(org/name) 또는 모델 폴더")
     g.add_argument("--patient_model", default=None, help="patient_llm 모델. 기본은 --model 과 같음")
     g.add_argument("--sub_answer_model", default=None, help="sub_answer_llm 모델. 기본은 --model 과 같음")
     g.add_argument("--reasoning_effort", default=None, help="기본 UOT_REASONING_EFFORT 또는 none. ''이면 보내지 않음")
@@ -102,8 +102,9 @@ def parse_args():
                         "logit: C-IP 방식. assistant 턴을 {\"answer\": \" 로 시작시키고 선택지 글자 토큰의 logit 만 softmax "
                         "(로컬 모델, close 전용) / logprob: sub_answer_llm 답 토큰의 logprobs / "
                         "verbalized: 확률을 JSON 으로 말하게 함 / "
-                        "entropy: logit 과 같은 softmax 확률 p 로 선택지별 confidence = p·log p "
-                        "(-p·log p 의 부호를 뒤집어 클수록 확신. 로컬 모델, close 전용) / "
+                        "entropy: 선택지 확률 p 로 선택지별 confidence = p·log p "
+                        "(-p·log p 의 부호를 뒤집어 클수록 확신. close 전용). p 는 로컬 모델이면 logit 과 같은 softmax 확률, "
+                        "API 모델이면 logprob 과 같은 답 글자 토큰의 top_logprobs 확률 / "
                         "기본: sub_answer_llm 이 로컬 모델이고 close 이면 logit, 그 외에는 logprob "
                         "(logprobs 를 거부하는 모델은 verbalized 를 직접 지정)")
     g.add_argument("--top_logprobs", type=int, default=5,
@@ -236,8 +237,10 @@ def main():
         f"question_type={args.question_type} "
         f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
         f"answer_type={args.answer_type} confidence={args.confidence_metric}/{task.confidence_mode}"
+        + (f"(p: {task.entropy_source})" if task.confidence_mode == "entropy" else "")
         + (" include_not_record=True" if args.include_not_record else ""))
-    if task.confidence_mode in ("logit", "entropy") and cases:   # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
+    uses_logit = task.confidence_mode == "logit" or (task.confidence_mode == "entropy" and task.entropy_source == "logit")
+    if uses_logit and cases:                                  # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
         import voa_prompts
         ids = {k: sub_answer.shared.class_token_id(voa_prompts.CIP_ANSWER_PREFILL, k) for k in cases[0]["options"]}
         log(f"[hf] C-IP 방식 확률: prefill {voa_prompts.CIP_ANSWER_PREFILL!r} 뒤 선택지 글자 토큰 id {ids}")
@@ -270,6 +273,8 @@ def main():
                "reasoning_effort": effort, "method": "value_of_answer",
                "question_type": args.question_type, "confidence_metric": args.confidence_metric,
                "confidence_mode_used": task.confidence_mode,
+               # entropy 모드에서 선택지 확률 p 를 읽은 방식 (로컬: logit, API: logprob). 다른 모드는 None
+               "entropy_prob_source": task.entropy_source if task.confidence_mode == "entropy" else None,
                # 실제로 쓴 top_logprobs (모델 상한에 걸리면 줄어듦), 토큰 logprobs 를 받으려고 늘린 출력 토큰 한도 (0 = 늘리지 않음)
                "top_logprobs_used": min(args.top_logprobs, getattr(sub_answer, "max_top_logprobs", None) or args.top_logprobs),
                "logprob_min_tokens": getattr(sub_answer, "logprob_min_tokens", 0),

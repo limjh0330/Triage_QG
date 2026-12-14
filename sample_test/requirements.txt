@@ -1,2 +1,27 @@
-openai>=1.58
-numpy>=1.24
+# sample_test 실행에 필요한 패키지 (API 모델, 로컬 모델, C-IP 비교, 분석 스크립트를 한 환경에서).
+#   pip install -r requirements.txt
+# torch 는 GPU 환경(CUDA 버전)에 맞는 빌드를 먼저 설치해 두는 것이 안전하다 (https://pytorch.org/get-started/locally/).
+#
+# 이 환경에 함께 넣을 수 없는 모델은 따로 정리했다 (모델 이름은 --model 별칭):
+#   phi-3-small → phi-3-small-requirements.txt  (transformers==4.40.2 등으로 고정. 아래 transformers>=5.4 와 충돌해
+#                                               setup_phi3.sh 가 별도 가상환경에 설치한다)
+#   qwen3.5-9b  → qwen-3.5-9b-requirements.txt  (선택: 선형 어텐션 GPU 커널. triton 이 torch 의 고정 버전과 달라야 하고
+#                                               causal-conv1d 는 torch 에 맞춘 wheel 이 필요해 setup_qwen35.sh 로 설치)
+
+# ---- 공통: API 모델(gpt-6-luna 등), UoT, 데이터
+openai>=1.58            # llm_client (API 모델), check_probs.py 의 API 응답 진단
+numpy>=1.24             # UoT 원본 코드(uot_bridge), C-IP 코드, 분석 스크립트
+
+# ---- 로컬 모델: llama-3.1-8b, qwen2.5-7b, qwen3.5-9b (run_voa_medqa / run_uot_medqa / test_all_info / check_probs)
+torch>=2.3
+transformers>=5.4       # qwen3.5-9b 의 qwen3_5 구조가 있는 버전 (5.4.0 에서 확인). 점검한 버전은 5.24.1, C-IP 공식 코드는 4.48.3
+accelerate>=0.33        # --device auto (여러 GPU 에 나눠 올림)
+packaging               # hf_client 가 transformers 버전을 비교할 때 씀
+
+# ---- C-IP 비교 실행 (run_cip_medqa.py 가 Conformal-IP-master/src/mediq 의 원본 모듈을 불러옴)
+datasets
+tqdm
+pandas                  # C-IP utils.py, 분석 스크립트(analyze_*.py)
+
+# ---- 분석 스크립트 (analyze_*.py)
+matplotlib

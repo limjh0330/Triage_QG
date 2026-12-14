@@ -199,10 +199,11 @@ UoT 는 LLM 을 한 번에 하나씩 순서대로 부르므로 이 비용을 호
 | `run_voa_medqa.py` | Value_of_answer 실행기 (인자, 케이스 루프, 요약) |
 | `voa_method.py` | Value_of_answer 흐름 (질문 생성, 환자 응답, 정답 확신도, 채택·이월, 최종 답) |
 | `voa_prompts.py` | Value_of_answer 의 doctor_llm / sub_answer_llm 프롬프트 |
-| `check_logprobs.py` | sub_answer_llm 모델이 logprobs 요청에 무엇을 돌려주는지 확인하는 진단 스크립트 |
 | `hf_client.py` | 로컬 transformers 모델 호출기 (`chat`, `chat_logprobs`, C-IP 방식 확률 `class_token_probs`, 여러 스레드의 `chat` 을 묶는 배치 생성) |
-| `check_local_probs.py` | 로컬 모델에서 C-IP 방식 확률(프롬프트, 선택지 토큰 id, 확률)이 의도대로 나오는지 보는 진단 스크립트 |
-| `requirements-local.txt` | 로컬 모델용 패키지 (torch, transformers, accelerate, tiktoken) |
+| `check_probs.py` | 모델별 라벨(A~D) 확률 점검. 로컬 모델은 C-IP 방식 확률(라벨 토큰 id, 프롬프트, logit 확률), API 모델은 logprobs 응답과 그 응답에서 뽑은 라벨 확률. 둘 다 logprob 방식 코드 경로도 점검 (예전 `check_local_probs.py` + `check_logprobs.py`) |
+| `requirements.txt` | 실행 패키지 전체 (API 모델, 로컬 모델 llama-3.1-8b / qwen2.5-7b / qwen3.5-9b, C-IP 비교, 분석) |
+| `phi-3-small-requirements.txt`, `setup_phi3.sh` | phi-3-small 전용 패키지 (transformers 4.40.2 고정이라 별도 가상환경. triton 3.4.0 도 이 가상환경에 고정) |
+| `qwen-3.5-9b-requirements.txt`, `setup_qwen35.sh` | qwen3.5-9b 전용, 선택: 선형 어텐션 GPU 커널(flash-linear-attention, triton 3.7.1, torch 에 맞춘 causal-conv1d wheel) 설치와 커널 점검 (`bash setup_qwen35.sh --check`) |
 
 ## Value_of_answer (`run_voa_medqa.py`)
 
@@ -300,7 +301,7 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 
 - `top_logprobs` 는 5 까지다 (20 을 보내면 400). `--top_logprobs` 기본값은 5 이고, 상한을 넘으면 오류 문장에서 상한을 읽어 줄여서 다시 요청한다. 선택지가 4개인 close 에서는 5개로 충분하지만, 상위 20개가 필요하면 `--sub_answer_model` 로 20 을 받는 모델을 써야 한다.
 - 출력 토큰 한도를 3 으로 두었을 때 3토큰을 다 쓰고도 토큰 logprobs 가 오지 않았다. 지금은 한도를 16 으로 두고 선택지 글자가 나오는 첫 위치를 읽는다. 그래도 출력이 잘려 logprobs 가 비면 한도를 4배씩 늘려 다시 요청하고, 그 밖의 이유로 비면 같은 요청을 다시 보낸다 (합쳐서 3번). 끝내 받지 못하면 마지막 응답의 `finish_reason`, 내용, 사용 토큰 수를 `confidence_fallback_reason` 에 적는다.
-- 모델이 실제로 무엇을 돌려주는지는 `python check_logprobs.py` 로 볼 수 있다 (요청 5건: 출력 한도 1 / 3 / 16 / 없음, Responses API).
+- 모델이 실제로 무엇을 돌려주는지는 `python check_probs.py --model <API 모델>` 로 볼 수 있다 ([A] 요청 5건: 출력 한도 1 / 3 / 16 / 없음, Responses API, [4] 실제 코드로 뽑은 라벨 확률).
 
 `--confidence_mode` 를 주지 않으면 sub_answer_llm 이 로컬 모델이고 close 이면 `logit`(C-IP 방식, 아래 절), 그 밖에는 `logprob` 을 쓴다. 실제로 쓴 방식은 `summary.json` 의 `confidence_mode_used` 에 남는다. `verbalized` 는 close 에서는 선택지별 확률을, open 에서는 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다. 모델이 `logprobs` 를 거부하면 자동으로 바꾸지 않고 케이스가 오류로 기록되므로, 그런 모델에는 `--confidence_mode verbalized` 를 직접 준다.
 모델이 `temperature` 를 거부해 빼고 호출한 경우에는 `summary.json` 의 `dropped_params` 에 역할별로 남는다.
@@ -320,8 +321,10 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 `--model` 에 로컬 모델을 주면 doctor_llm / patient_llm / sub_answer_llm 세 역할이 그 모델 **한 벌을 공유**한다. C-IP(Conformal Information Pursuit, NeurIPS 2025)가 한 LLM 으로 predictor·querier(의사)와 answerer(환자)를 모두 돌리는 것과 같은 구성이고, API 키는 필요 없다.
 
 ```bash
-pip install -r requirements.txt -r requirements-local.txt
-python check_local_probs.py --model llama-3.1-8b                     # 처음 한 번: 프롬프트, 토큰 id, 확률 점검
+pip install -r requirements.txt                                 # phi-3-small 은 bash setup_phi3.sh (별도 가상환경)
+bash setup_qwen35.sh                                            # qwen3.5-9b 를 GPU 에서 빠르게 (선택, 아래 표 참고)
+python check_probs.py --model all --trust_remote_code          # 처음 한 번: 네 모델의 라벨 토큰 id, 프롬프트, 확률 점검
+python check_probs.py --model all --tokenizer_only --trust_remote_code   # 토큰 id 만 (가중치 없이)
 python run_voa_medqa.py --model llama-3.1-8b
 python run_voa_medqa.py --model qwen2.5-7b
 python run_voa_medqa.py --model phi-3-small --trust_remote_code
@@ -333,7 +336,7 @@ python run_voa_medqa.py --model qwen3.5-9b
 | `llama-3.1-8b` | `meta-llama/Meta-Llama-3.1-8B-Instruct` | 접근 승인이 필요한 저장소다. 승인 뒤 `huggingface-cli login` |
 | `qwen2.5-7b` | `Qwen/Qwen2.5-7B-Instruct` | |
 | `phi-3-small` | `microsoft/Phi-3-small-128k-instruct` | 모델 저장소의 코드를 실행해야 하므로 `--trust_remote_code` 가 필요하다. 토크나이저가 tiktoken 을 쓴다 |
-| `qwen3.5-9b` (`qwen-3.5-9b`) | `Qwen/Qwen3.5-9B` | C-IP 논문 밖의 추가 모델. qwen3_5 를 아는 transformers 5.x 가 필요하다. 비전 인코더가 붙은 체크포인트지만 텍스트 부분만 올린다. 기본이 thinking 모드라 `enable_thinking=False` 로 끄고 쓴다 (빈 `<think></think>` 뒤에서 바로 답함). 저장소에 `generation_config.json` 이 없어 `<\|im_end\|>` 에서 멈추도록 eos 를 더한다. 선형 어텐션 층용 `flash-linear-attention`, `causal-conv1d` 가 없으면 느린 torch 구현을 쓴다 |
+| `qwen3.5-9b` (`qwen-3.5-9b`) | `Qwen/Qwen3.5-9B` | C-IP 논문 밖의 추가 모델. qwen3_5 를 아는 transformers 5.x 가 필요하다. 비전 인코더가 붙은 체크포인트지만 텍스트 부분만 올린다. 기본이 thinking 모드라 `enable_thinking=False` 로 끄고 쓴다 (빈 `<think></think>` 뒤에서 바로 답함). 저장소에 `generation_config.json` 이 없어 `<\|im_end\|>` 에서 멈추도록 eos 를 더한다. 24/32 층이 선형 어텐션(Gated DeltaNet)이라 GPU 커널 `flash-linear-attention`(fla), `causal-conv1d` 를 쓰며, 없으면 transformers 가 "... is falling back to its reference PyTorch implementation" 경고와 함께 느린 torch 구현을 쓴다 (결과는 같음). `bash setup_qwen35.sh` 로 설치한다. Blackwell GPU(sm_100/sm_120)에서는 fla 에 triton>=3.7.1 이 필요해 (torch 2.8.0 의 triton 3.4.0 으로는 CUDA illegal memory access 위험) 그보다 낮으면 `hf_client` 가 fla 를 끄고 알린다 (`TRIAGE_FLA=on` 이면 그대로 씀, `off` 면 항상 끔). causal-conv1d 는 불러오기 전에 이 GPU 에서 한 번 돌려 보고 안 되면 실제 오류와 함께 끈다 |
 
 별칭 대신 Hugging Face id(`org/name`)나 내려받은 모델 폴더 경로를 줘도 된다. 이름에 `/` 가 없고 별칭도 아니면 API 모델로 본다 (`--backend hf` 로 강제할 수 있다).
 
@@ -388,8 +391,8 @@ C-IP 공식 코드(`compute_posteriors`, `get_class_probs_from_logits`)와 같�
 다른 점
 
 - **확률 추출 방법만 통일했다.** C-IP 의 conformal 보정(길이별 임계값, 예측 집합 크기)은 들어 있지 않다. 질문을 고르는 기준은 VoA 의 `delta_of_confidence` 그대로다.
-- 공식 MediQ 코드(`src/mediq/`)는 Llama-3.1-8B 만 받고(`mediq_entropy.py` 는 Phi-3-medium 도 받는다) Llama 의 선택지 토큰 id 를 `[32, 33, 34, 35]` 로 적어 두었다. Qwen2.5-7B 와 Phi-3-small 은 20Q 코드(`src/20q/`)에만 있다. 여기서는 토크나이저에서 id 를 구하므로 세 모델 모두 MedQA 에 쓸 수 있다. Llama-3.1 에서 32~35 가 나오는지는 `check_local_probs.py` 와 `run.log` 로 확인한다.
-- 공식 코드는 chat template 결과를 문자열로 만든 뒤 기본 설정으로 다시 토큰화해, 토크나이저가 BOS 를 붙이는 모델(Llama)에서는 BOS 가 두 번 들어간다. 여기서는 한 번만 넣는다. 차이의 크기는 `check_local_probs.py` 의 [5] (b) 에서 볼 수 있다.
+- 공식 MediQ 코드(`src/mediq/`)는 Llama-3.1-8B 만 받고(`mediq_entropy.py` 는 Phi-3-medium 도 받는다) Llama 의 선택지 토큰 id 를 `[32, 33, 34, 35]` 로 적어 두었다. Qwen2.5-7B 와 Phi-3-small 은 20Q 코드(`src/20q/`)에만 있다. 여기서는 토크나이저에서 id 를 구하므로 세 모델 모두 MedQA 에 쓸 수 있다. Llama-3.1 에서 32~35 가 나오는지는 `check_probs.py` 와 `run.log` 로 확인한다. 공식 코드에 값이 없는 Qwen2.5-7B, Qwen3.5-9B, Phi-3-small 도 토크나이저로 확인하면 A~D 가 32~35 다 (`check_probs.KNOWN_CLASS_IDS`).
+- 공식 코드는 chat template 결과를 문자열로 만든 뒤 기본 설정으로 다시 토큰화해, 토크나이저가 BOS 를 붙이는 모델(Llama)에서는 BOS 가 두 번 들어간다. 여기서는 한 번만 넣는다. 차이의 크기는 `check_probs.py` 의 `official-b` 에서 볼 수 있다.
 - 공식 코드는 system 프롬프트를 `.format` 없이 써서 형식 예시의 중괄호가 `{{...}}` 로 들어간다. 여기서는 `{...}` 한 겹이다.
 - 공식 코드의 Conversation Log 는 `Patient's Fact: <응답>` 한 줄씩이다 (환자가 사실 문장으로 답한다). VoA 의 환자는 Yes/No 로 답하므로 `Doctor's Question: ... / Patient's Answer: ...` 로 질문을 함께 적는다.
 - 공식 코드는 `generate(max_new_tokens=1, output_logits=True)` 의 첫 logit 을 쓰고, 여기서는 forward 한 번의 마지막 위치 logit 을 쓴다. 같은 값이다.
@@ -399,7 +402,7 @@ C-IP 공식 코드(`compute_posteriors`, `get_class_probs_from_logits`)와 같�
 
 `hf_client` 와 `logit` 방식은 무작위로 초기화한 소형 모델에 Llama-3.1 / ChatML(Qwen) / Phi-3-small 형식의 chat template 을 붙여 점검했다 (transformers 5.24.1). 확률이 공식 코드의 계산 순서와 같은 값인지, 프롬프트가 공식 문자열과 같은지, VoA 전체 흐름이 도는지를 확인한 것이다. **실제 Llama-3.1-8B, Qwen2.5-7B, Phi-3-small 가중치로는 돌려 보지 않았다.** 처음 실행할 때 확인할 것
 
-- `python check_local_probs.py --model <모델>` 의 [1] 프롬프트가 `{"answer": "` 로 끝나는지, [2] 토큰 id 가 선택지 글자인지, [3] `option_mass` 가 1 에 가까운지, [5] (a) 차이가 0 에 가까운지
+- `python check_probs.py --model <모델 ...|all>` 의 요약에서 모델마다 토큰 id, 프롬프트, logit 확률, logprob 확률 묶음이 모두 PASS 인지
 - 실행 뒤 `summary.json` 의 `confidence_mode_used` 가 `logit` 인지, `min_option_mass` 가 낮지 않은지
 - Phi-3-small 은 모델 저장소의 코드가 특정 패키지 버전을 요구한다. 불러오지 못하면 모델 카드에 적힌 버전으로 별도 환경을 만든다. `continue_final_message` 가 없는 transformers 에서는 공식 코드처럼 턴 종료 문자열을 잘라 내는 방식으로 자동 처리한다.
 - 7~8B 모델은 `Question i: ...?` / `ANSWER: ...` 형식이나 환자의 Yes/No 형식을 gpt-6-luna 보다 자주 어길 수 있다. `run.log` 의 질문 생성 재요청, `other` 라벨 수를 본다.

@@ -22,7 +22,8 @@
 # 실험 (-e): all_info = test_all_info.py (context 전체 → 최종 답, 기초 성능) / voa = run_voa_medqa.py / uot = run_uot_medqa.py
 # 모델 (-m): API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small, qwen3.5-9b), Hugging Face id, 모델 폴더.
 #   phi-3-small 에는 --trust_remote_code 를 자동으로 붙이고, 필요한 패키지(einops, tiktoken)가 없으면
-#   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: pip install -r requirements-local.txt).
+#   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: bash setup_phi3.sh 또는 pip install -r phi-3-small-requirements.txt.
+#   transformers 버전이 달라 requirements.txt 와 다른 가상환경이 필요하다).
 #
 # uot 병렬 (-j / --uot_parallel): run_uot_medqa.py 의 --n_parallel. 로컬 모델은 동시에 진행하는 케이스들의 생성 요청을
 #   묶어 배치로 디코딩해 훨씬 빠르다. 배치 연산은 bs=1 과 수치가 조금 달라 -j 1 과 출력이 같지는 않다. 1 이면 기존과 같은 순차 실행.

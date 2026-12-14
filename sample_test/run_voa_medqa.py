@@ -181,7 +181,7 @@ def main():
         problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
         if problem:
             raise SystemExit(f"설정 오류: {problem}")
-    exp =args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
+    exp =args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.answer_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
                             f"{'inclNR_' if args.include_not_record else ''}{'mock' if args.mock else model_tag}")
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -216,7 +216,7 @@ def main():
             try:
                 import transformers
             except ImportError:
-                raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements-local.txt")
+                raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements.txt")
             transformers.set_seed(args.seed)
             for shared in local_models.values():              # 케이스를 시작하기 전에 모델부터 올린다
                 shared.load()

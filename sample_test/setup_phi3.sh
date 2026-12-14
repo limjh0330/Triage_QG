@@ -15,7 +15,7 @@ source "$VENV_DIR/bin/activate"
 
 # 2. Phi-3-small 의존성 설치
 python -m pip install \
-    -r "$PROJECT_DIR/sample_test/phi3-requirements.txt"
+    -r "$PROJECT_DIR/sample_test/phi-3-small-requirements.txt"
 
 # 3. FlashAttention wheel 호환 조건 확인
 python - <<'PY'

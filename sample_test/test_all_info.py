@@ -196,7 +196,7 @@ def main():
         try:
             import transformers
         except ImportError:
-            raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements-local.txt")
+            raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements.txt")
         transformers.set_seed(args.seed)
         shared = hf_client.get_shared_model(model, args.device, args.dtype, args.trust_remote_code,
                                             args.attn_implementation)

@@ -25,6 +25,9 @@ Qwen3.5-9B (Qwen/Qwen3.5-9B)
     생성을 멈추도록 토크나이저의 eos 를 eos_token_id 에 더한다.
   - 24/32 층이 Gated DeltaNet(선형 어텐션)이고 그 캐시는 crop 이 없어, continuation_logprobs 는 문자열마다 전체를 다시
     계산한다. flash-linear-attention, causal-conv1d 가 없으면 transformers 가 느린 torch 구현을 쓴다 (경고가 나옴).
+    두 커널은 setup_qwen35.sh 로 설치한다. 쓰면 위험하거나 돌지 않는 커널(Blackwell GPU 에서 triton<3.7.1 인 fla, 이
+    환경의 torch·GPU 와 맞지 않는 causal-conv1d)은 모델을 불러오기 전에 막고 이유를 알린다
+    (``_prepare_linear_attention_kernels``, 환경 변수 TRIAGE_FLA=auto|on|off).
 
 배치 생성 (``HFModel.enable_batching``)
   여러 스레드가 동시에 ``HFChatClient.chat()`` 을 부르면 그 요청들을 모아 왼쪽 패딩한 배치 하나로 ``generate`` 한다.
@@ -96,6 +99,112 @@ def _pick_dtype(dtype: Optional[str], device: str):
     return torch.float32
 
 
+# ---------------------------------------------------------------------- 선형 어텐션 커널 (Qwen3.5)
+# Gated DeltaNet 층은 GPU 에서 두 패키지의 커널을 쓴다. transformers 는 모델 코드를 import 할 때 이 패키지들을 import 해
+# 보고, 안 되면 "... is falling back to its reference PyTorch implementation ..." 경고를 내고 torch 구현을 쓴다.
+#   flash-linear-attention (import 이름 fla): chunk / fused_recurrent_gated_delta_rule  (Triton 커널)
+#   causal-conv1d: causal_conv1d_fn / causal_conv1d_update                               (CUDA 확장)
+FLA_MIN_TRITON_BLACKWELL = "3.7.1"     # fla.utils.env: Blackwell(sm_100/sm_120)에서 이보다 낮은 triton 은 illegal memory access 위험
+_KERNEL_HINT = "설치: bash setup_qwen35.sh"
+_kernels_prepared = False
+
+
+def _has_linear_attention(cfg) -> bool:
+    """설정에 선형 어텐션 층이 있는지 (Qwen3.5 는 text_config.layer_types 에 'linear_attention')."""
+    for c in (cfg, getattr(cfg, "text_config", None)):
+        if c is not None and "linear_attention" in (getattr(c, "layer_types", None) or ()):
+            return True
+    return False
+
+
+def _block_import(name: str) -> None:
+    """이 프로세스에서 ``import name`` 이 ImportError 를 내게 한다. transformers 는 그 패키지가 없는 것으로 보고 torch
+    구현을 쓴다 (5.2x: import 실패 → torch 구현, 5.4: importlib.util.find_spec 이 None → 쓰지 않음)."""
+    import sys
+    sys.modules[name] = None      # type: ignore[assignment]
+
+
+def _dist_version(*dists: str) -> Optional[str]:
+    from importlib import metadata
+    for dist in dists:
+        try:
+            return metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            pass
+    return None
+
+
+def _probe_causal_conv1d(device: str, dtype) -> None:
+    """causal-conv1d 를 import 해 이 GPU 에서 작은 입력으로 한 번 돌린다. 쓸 수 없으면 예외."""
+    import torch
+    from causal_conv1d import causal_conv1d_fn
+    x = torch.randn(1, 64, 8, device=device, dtype=dtype)
+    w = torch.randn(64, 4, device=device, dtype=dtype)
+    causal_conv1d_fn(x, w, None, activation="silu")
+    torch.cuda.synchronize(device)
+
+
+def _prepare_linear_attention_kernels(dev: str, sharded: bool, dtype) -> None:
+    """선형 어텐션 층의 커널 패키지를 쓸지 모델 코드를 import 하기 전에 정한다 (프로세스당 한 번).
+
+    - fla: Blackwell GPU(sm_100/sm_120)에서 triton < 3.7.1 이면 fla 의 Triton 커널이 CUDA illegal memory access 를 낼 수
+      있다 (fla 가 import 할 때 내는 경고). 이 오류는 CUDA 컨텍스트를 망가뜨려 그 뒤 모든 케이스가 실패하므로 이 조합에서는
+      fla 를 막고 torch 구현(느리지만 정확)을 쓴다. 환경 변수 TRIAGE_FLA=on 이면 막지 않고, off 면 항상 막는다.
+    - causal-conv1d: 설치돼 있으면 이 GPU 에서 한 번 돌려 보고, 실패하면(다른 torch 로 빌드돼 import 가 안 됨, 이 GPU 용
+      커널이 없음 등) 실제 오류를 알리고 막는다. transformers 의 경고는 이유를 알려 주지 않고, 5.4 는 import 실패에서 멈춘다.
+    """
+    global _kernels_prepared
+    import importlib.util
+    import torch
+    if _kernels_prepared or not torch.cuda.is_available() or not (sharded or dev.startswith("cuda")):
+        return                                     # CPU·MPS 에서는 transformers 가 어차피 torch 구현을 쓴다
+    _kernels_prepared = True
+    if sharded:
+        probe_dev = "cuda:0"
+        caps = [torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())]
+    else:
+        probe_dev = dev
+        caps = [torch.cuda.get_device_capability(torch.device(dev))]
+    gpu = ", ".join(sorted({f"sm_{a}{b}" for a, b in caps}))
+    slow = "정확하지만 느림. 이어서 나오는 transformers 의 'falling back' 경고는 이 때문"
+
+    # ---- causal-conv1d
+    if importlib.util.find_spec("causal_conv1d") is None:
+        print(f"[HF] causal-conv1d 가 설치돼 있지 않아 합성곱을 torch 구현으로 계산합니다 ({slow}). {_KERNEL_HINT}",
+              flush=True)
+    else:
+        try:
+            _probe_causal_conv1d(probe_dev, dtype)
+        except Exception as exc:                   # ImportError(undefined symbol 등), RuntimeError(no kernel image 등)
+            _block_import("causal_conv1d")
+            msg = (str(exc).strip().splitlines() or [""])[0][:300]
+            print(f"[HF] 경고: causal-conv1d {_dist_version('causal-conv1d')} 를 이 환경(torch {torch.__version__}, {gpu})에서 "
+                  f"쓸 수 없어 torch 구현으로 계산합니다 ({slow}).\n"
+                  f"     {type(exc).__name__}: {msg}\n"
+                  f"     다른 torch 로 빌드됐거나(pip 의 격리 빌드) 이 GPU 용 커널이 없는 경우입니다. {_KERNEL_HINT}",
+                  flush=True)
+
+    # ---- flash-linear-attention
+    mode = os.environ.get("TRIAGE_FLA", "auto").strip().lower()
+    triton_ver = _dist_version("triton", "pytorch-triton")
+    if mode in ("off", "0", "false", "no"):
+        _block_import("fla")
+        print("[HF] TRIAGE_FLA=off: flash-linear-attention 을 쓰지 않고 Gated DeltaNet 층을 torch 구현으로 계산합니다.",
+              flush=True)
+    elif importlib.util.find_spec("fla") is None:
+        print(f"[HF] flash-linear-attention 이 설치돼 있지 않아 Gated DeltaNet 층을 torch 구현으로 계산합니다 ({slow}). "
+              f"{_KERNEL_HINT}", flush=True)
+    elif mode not in ("on", "1", "true", "yes", "force"):
+        from packaging.version import Version
+        old = triton_ver is None or Version(triton_ver) < Version(FLA_MIN_TRITON_BLACKWELL)
+        if old and any(major in (10, 12) for major, _ in caps):
+            _block_import("fla")
+            print(f"[HF] 경고: Blackwell GPU({gpu})에서 triton {triton_ver} 으로 flash-linear-attention 을 쓰면 CUDA illegal "
+                  f"memory access 가 날 수 있습니다 (triton {FLA_MIN_TRITON_BLACKWELL} 이상 필요). 이번 실행은 fla 를 끄고 "
+                  f"torch 구현으로 계산합니다 ({slow}).\n"
+                  f"     {_KERNEL_HINT} (triton 을 올림). 위험을 감수하고 그대로 쓰려면 TRIAGE_FLA=on", flush=True)
+
+
 class HFModel:
     """모델·토크나이저 한 벌. 여러 역할의 ``HFChatClient`` 가 공유한다."""
 
@@ -127,13 +236,13 @@ class HFModel:
             from transformers import AutoModelForCausalLM, AutoTokenizer
         except ImportError as exc:
             raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  "
-                             "pip install -r requirements-local.txt") from exc
+                             "pip install -r requirements.txt (phi-3-small 은 phi-3-small-requirements.txt)") from exc
         if any(key in self.name.lower() for key in _NEEDS_REMOTE_CODE) and not self.trust_remote_code:
             raise SystemExit(f"{self.name} 은 모델 저장소에 든 코드를 실행해야 불러올 수 있습니다. "
-                             "내용을 확인한 뒤 --trust_remote_code 를 붙여 다시 실행하세요 (tiktoken 패키지도 필요).")
+                             "내용을 확인한 뒤 --trust_remote_code 를 붙여 다시 실행하세요 (패키지: phi-3-small-requirements.txt).")
         try:                                   # transformers 가 모델 구조를 모르면 (예: 오래된 버전에 qwen3_5) 바로 알린다
             from transformers import AutoConfig
-            AutoConfig.from_pretrained(self.name, trust_remote_code=self.trust_remote_code)
+            cfg = AutoConfig.from_pretrained(self.name, trust_remote_code=self.trust_remote_code)
         except (ValueError, KeyError) as exc:
             if "does not recognize this architecture" in str(exc) or "model type" in str(exc):
                 raise SystemExit(f"설치된 transformers 가 {self.name} 의 모델 구조를 모릅니다. "
@@ -144,6 +253,8 @@ class HFModel:
         dtype = _pick_dtype(self.dtype_arg, dev)
         print(f"[HF] {self.name} 불러오는 중 (device={'auto' if sharded else dev}, dtype={str(dtype).split('.')[-1]})",
               flush=True)
+        if _has_linear_attention(cfg):         # 모델 코드를 import 하기 전에 정해야 한다 (그때 커널 패키지를 찾음)
+            _prepare_linear_attention_kernels(dev, sharded, dtype)
         tok = AutoTokenizer.from_pretrained(self.name, trust_remote_code=self.trust_remote_code)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token

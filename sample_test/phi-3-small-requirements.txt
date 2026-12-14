@@ -1,0 +1,20 @@
+# phi-3-small (microsoft/Phi-3-small-128k-instruct) 전용 패키지. requirements.txt 와 한 환경에 넣을 수 없다:
+#   모델 저장소의 코드(trust_remote_code)가 transformers 4.40.2 기준이라 아래처럼 고정하는데,
+#   requirements.txt 는 qwen3.5-9b 때문에 transformers>=5.4 가 필요하다.
+# setup_phi3.sh 가 --system-site-packages 로 만든 별도 가상환경(/root/venvs/phi3)에 설치한다. 그래서 여기에는 기본 환경
+# (requirements.txt)과 달라야 하는 것만 적는다 (openai, numpy, torch 등은 기본 환경의 것을 그대로 씀).
+# flash-attn 은 torch·CUDA 버전에 맞는 wheel 을 setup_phi3.sh 가 따로 설치한다.
+#   bash setup_phi3.sh        (또는 그 가상환경 안에서 pip install -r phi-3-small-requirements.txt)
+transformers==4.40.2
+# 기본 환경의 triton 은 qwen3.5-9b 커널(setup_qwen35.sh) 때문에 3.7.1 로 올라갈 수 있다. Phi-3-small 원격 코드의 블록 희소
+# 어텐션 Triton 커널은 torch 2.8.0 과 짝인 3.4.0 에서 돌던 그대로 쓰도록 이 가상환경에 고정한다.
+triton==3.4.0; sys_platform == "linux"
+tokenizers==0.19.1
+huggingface_hub==0.23.5
+accelerate==0.30.1
+tiktoken==0.6.0
+pytest
+packaging
+ninja
+einops
+psutil

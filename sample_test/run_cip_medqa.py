@@ -173,7 +173,7 @@ def import_cip(cip_dir: Path):
         import utils as U
     except ImportError as exc:
         raise SystemExit(f"C-IP 원본 모듈을 불러오지 못했습니다: {exc}\n"
-                         "  pip install -r requirements-local.txt   (torch, transformers, datasets, pandas 필요)") from exc
+                         "  pip install -r requirements.txt   (torch, transformers, datasets, pandas, tqdm 필요)") from exc
     if Path(U.__file__).resolve().parent != cip_dir:
         raise SystemExit(f"'utils' 가 C-IP 의 utils.py 가 아닌 {U.__file__} 로 불러와졌습니다")
     original = U.compute_upper_bound_formula

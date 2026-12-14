@@ -273,7 +273,7 @@ def main():
             try:
                 import transformers
             except ImportError:
-                raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements-local.txt")
+                raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements.txt")
             transformers.set_seed(args.seed)
             for shared in local_models.values():                 # 케이스를 시작하기 전에 모델부터 올린다
                 shared.load()

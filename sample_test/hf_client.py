@@ -105,7 +105,7 @@ def _pick_dtype(dtype: Optional[str], device: str):
 #   flash-linear-attention (import 이름 fla): chunk / fused_recurrent_gated_delta_rule  (Triton 커널)
 #   causal-conv1d: causal_conv1d_fn / causal_conv1d_update                               (CUDA 확장)
 FLA_MIN_TRITON_BLACKWELL = "3.7.1"     # fla.utils.env: Blackwell(sm_100/sm_120)에서 이보다 낮은 triton 은 illegal memory access 위험
-_KERNEL_HINT = "설치: bash setup_qwen35.sh"
+_KERNEL_HINT = "설치는 bash setup_qwen35.sh, 실행은 그 가상환경(기본 /root/venvs/qwen3.5_9)에서"
 _kernels_prepared = False
 
 
@@ -132,6 +132,16 @@ def _dist_version(*dists: str) -> Optional[str]:
         except metadata.PackageNotFoundError:
             pass
     return None
+
+
+def _triton_version() -> Optional[str]:
+    """실제로 import 되는 triton 의 버전 (fla 가 검사하는 값과 같음). 가상환경과 기본 환경에 서로 다른 triton 이 있으면
+    sys.path 에서 먼저 오는 쪽이다."""
+    try:
+        import triton
+        return str(triton.__version__)
+    except Exception:
+        return None
 
 
 def _probe_causal_conv1d(device: str, dtype) -> None:
@@ -186,7 +196,7 @@ def _prepare_linear_attention_kernels(dev: str, sharded: bool, dtype) -> None:
 
     # ---- flash-linear-attention
     mode = os.environ.get("TRIAGE_FLA", "auto").strip().lower()
-    triton_ver = _dist_version("triton", "pytorch-triton")
+    triton_ver = _triton_version()
     if mode in ("off", "0", "false", "no"):
         _block_import("fla")
         print("[HF] TRIAGE_FLA=off: flash-linear-attention 을 쓰지 않고 Gated DeltaNet 층을 torch 구현으로 계산합니다.",
@@ -202,7 +212,8 @@ def _prepare_linear_attention_kernels(dev: str, sharded: bool, dtype) -> None:
             print(f"[HF] 경고: Blackwell GPU({gpu})에서 triton {triton_ver} 으로 flash-linear-attention 을 쓰면 CUDA illegal "
                   f"memory access 가 날 수 있습니다 (triton {FLA_MIN_TRITON_BLACKWELL} 이상 필요). 이번 실행은 fla 를 끄고 "
                   f"torch 구현으로 계산합니다 ({slow}).\n"
-                  f"     {_KERNEL_HINT} (triton 을 올림). 위험을 감수하고 그대로 쓰려면 TRIAGE_FLA=on", flush=True)
+                  f"     {_KERNEL_HINT} (가상환경의 triton 3.7.1 을 씀). 위험을 감수하고 그대로 쓰려면 TRIAGE_FLA=on",
+                  flush=True)
 
 
 class HFModel:

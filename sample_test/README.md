@@ -203,7 +203,7 @@ UoT 는 LLM 을 한 번에 하나씩 순서대로 부르므로 이 비용을 호
 | `check_probs.py` | 모델별 라벨(A~D) 확률 점검. 로컬 모델은 C-IP 방식 확률(라벨 토큰 id, 프롬프트, logit 확률), API 모델은 logprobs 응답과 그 응답에서 뽑은 라벨 확률. 둘 다 logprob 방식 코드 경로도 점검 (예전 `check_local_probs.py` + `check_logprobs.py`) |
 | `requirements.txt` | 실행 패키지 전체 (API 모델, 로컬 모델 llama-3.1-8b / qwen2.5-7b / qwen3.5-9b, C-IP 비교, 분석) |
 | `phi-3-small-requirements.txt`, `setup_phi3.sh` | phi-3-small 전용 패키지 (transformers 4.40.2 고정이라 별도 가상환경. triton 3.4.0 도 이 가상환경에 고정) |
-| `qwen-3.5-9b-requirements.txt`, `setup_qwen35.sh` | qwen3.5-9b 전용, 선택: 선형 어텐션 GPU 커널(flash-linear-attention, triton 3.7.1, torch 에 맞춘 causal-conv1d wheel) 설치와 커널 점검 (`bash setup_qwen35.sh --check`) |
+| `qwen-3.5-9b-requirements.txt`, `setup_qwen35.sh` | qwen3.5-9b 전용, 선택: 선형 어텐션 GPU 커널(flash-linear-attention, triton 3.7.1, torch 에 맞춘 causal-conv1d wheel)을 별도 가상환경(`/root/venvs/qwen3.5_9`, `--system-site-packages`)에 설치하고 커널 점검 (`bash setup_qwen35.sh --check`) |
 
 ## Value_of_answer (`run_voa_medqa.py`)
 
@@ -322,13 +322,13 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 
 ```bash
 pip install -r requirements.txt                                 # phi-3-small 은 bash setup_phi3.sh (별도 가상환경)
-bash setup_qwen35.sh                                            # qwen3.5-9b 를 GPU 에서 빠르게 (선택, 아래 표 참고)
+bash setup_qwen35.sh                                            # qwen3.5-9b 를 GPU 에서 빠르게 (선택, 별도 가상환경. 아래 표 참고)
 python check_probs.py --model all --trust_remote_code          # 처음 한 번: 네 모델의 라벨 토큰 id, 프롬프트, 확률 점검
 python check_probs.py --model all --tokenizer_only --trust_remote_code   # 토큰 id 만 (가중치 없이)
 python run_voa_medqa.py --model llama-3.1-8b
 python run_voa_medqa.py --model qwen2.5-7b
 python run_voa_medqa.py --model phi-3-small --trust_remote_code
-python run_voa_medqa.py --model qwen3.5-9b
+source /root/venvs/qwen3.5_9/bin/activate && python run_voa_medqa.py --model qwen3.5-9b   # setup_qwen35.sh 를 썼다면
 ```
 
 | 별칭 | Hugging Face id | 비고 |
@@ -336,7 +336,7 @@ python run_voa_medqa.py --model qwen3.5-9b
 | `llama-3.1-8b` | `meta-llama/Meta-Llama-3.1-8B-Instruct` | 접근 승인이 필요한 저장소다. 승인 뒤 `huggingface-cli login` |
 | `qwen2.5-7b` | `Qwen/Qwen2.5-7B-Instruct` | |
 | `phi-3-small` | `microsoft/Phi-3-small-128k-instruct` | 모델 저장소의 코드를 실행해야 하므로 `--trust_remote_code` 가 필요하다. 토크나이저가 tiktoken 을 쓴다 |
-| `qwen3.5-9b` (`qwen-3.5-9b`) | `Qwen/Qwen3.5-9B` | C-IP 논문 밖의 추가 모델. qwen3_5 를 아는 transformers 5.x 가 필요하다. 비전 인코더가 붙은 체크포인트지만 텍스트 부분만 올린다. 기본이 thinking 모드라 `enable_thinking=False` 로 끄고 쓴다 (빈 `<think></think>` 뒤에서 바로 답함). 저장소에 `generation_config.json` 이 없어 `<\|im_end\|>` 에서 멈추도록 eos 를 더한다. 24/32 층이 선형 어텐션(Gated DeltaNet)이라 GPU 커널 `flash-linear-attention`(fla), `causal-conv1d` 를 쓰며, 없으면 transformers 가 "... is falling back to its reference PyTorch implementation" 경고와 함께 느린 torch 구현을 쓴다 (결과는 같음). `bash setup_qwen35.sh` 로 설치한다. Blackwell GPU(sm_100/sm_120)에서는 fla 에 triton>=3.7.1 이 필요해 (torch 2.8.0 의 triton 3.4.0 으로는 CUDA illegal memory access 위험) 그보다 낮으면 `hf_client` 가 fla 를 끄고 알린다 (`TRIAGE_FLA=on` 이면 그대로 씀, `off` 면 항상 끔). causal-conv1d 는 불러오기 전에 이 GPU 에서 한 번 돌려 보고 안 되면 실제 오류와 함께 끈다 |
+| `qwen3.5-9b` (`qwen-3.5-9b`) | `Qwen/Qwen3.5-9B` | C-IP 논문 밖의 추가 모델. qwen3_5 를 아는 transformers 5.x 가 필요하다. 비전 인코더가 붙은 체크포인트지만 텍스트 부분만 올린다. 기본이 thinking 모드라 `enable_thinking=False` 로 끄고 쓴다 (빈 `<think></think>` 뒤에서 바로 답함). 저장소에 `generation_config.json` 이 없어 `<\|im_end\|>` 에서 멈추도록 eos 를 더한다. 24/32 층이 선형 어텐션(Gated DeltaNet)이라 GPU 커널 `flash-linear-attention`(fla), `causal-conv1d` 를 쓰며, 없으면 transformers 가 "... is falling back to its reference PyTorch implementation" 경고와 함께 느린 torch 구현을 쓴다 (결과는 같음). `bash setup_qwen35.sh` 로 별도 가상환경에 설치하고 그 가상환경에서 실행한다 (설치 끝의 pip `ERROR: ... torch 2.8.0+cu129 requires triton==3.4.0` 은 설치 후 안내일 뿐이라 스크립트는 `--no-warn-conflicts` 로 끈다). Blackwell GPU(sm_100/sm_120)에서는 fla 에 triton>=3.7.1 이 필요해 (torch 2.8.0 의 triton 3.4.0 으로는 CUDA illegal memory access 위험) 그보다 낮으면 `hf_client` 가 fla 를 끄고 알린다 (`TRIAGE_FLA=on` 이면 그대로 씀, `off` 면 항상 끔). causal-conv1d 는 불러오기 전에 이 GPU 에서 한 번 돌려 보고 안 되면 실제 오류와 함께 끈다 |
 
 별칭 대신 Hugging Face id(`org/name`)나 내려받은 모델 폴더 경로를 줘도 된다. 이름에 `/` 가 없고 별칭도 아니면 API 모델로 본다 (`--backend hf` 로 강제할 수 있다).
 

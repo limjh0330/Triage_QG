@@ -6,8 +6,8 @@
 # flash-attn 은 torch·CUDA 버전에 맞는 wheel 을 setup_phi3.sh 가 따로 설치한다.
 #   bash setup_phi3.sh        (또는 그 가상환경 안에서 pip install -r phi-3-small-requirements.txt)
 transformers==4.40.2
-# 기본 환경의 triton 은 qwen3.5-9b 커널(setup_qwen35.sh) 때문에 3.7.1 로 올라갈 수 있다. Phi-3-small 원격 코드의 블록 희소
-# 어텐션 Triton 커널은 torch 2.8.0 과 짝인 3.4.0 에서 돌던 그대로 쓰도록 이 가상환경에 고정한다.
+# Phi-3-small 원격 코드의 블록 희소 어텐션 Triton 커널은 torch 2.8.0 과 짝인 3.4.0 에서 돌던 그대로 쓴다. qwen3.5-9b 의
+# triton 3.7.1 은 setup_qwen35.sh 의 별도 가상환경에만 들어가지만, 기본 환경의 triton 이 바뀌어도 영향이 없도록 고정한다.
 triton==3.4.0; sys_platform == "linux"
 tokenizers==0.19.1
 huggingface_hub==0.23.5

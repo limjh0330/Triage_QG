@@ -195,10 +195,12 @@ UoT 는 LLM 을 한 번에 하나씩 순서대로 부르므로 이 비용을 호
 | `llm_client.py` | `.env` 로더, OpenAI 호출기 (`chat`, top_logprobs 를 읽는 `chat_logprobs`) |
 | `medqa_data.py`, `medqa_prompts.py` | 데이터 정규화, 프롬프트 |
 | `paper_reward.py`, `check_reward_example.py` | 논문 식 reward, 원본 값과의 비교 예시 |
-| `mock_llm.py` | 오프라인 점검용 가짜 LLM (UoT, Value_of_answer 공용) |
+| `mock_llm.py` | 오프라인 점검용 가짜 LLM (UoT, Value_of_answer 공용. C-IP 는 `CIPMockLLM`) |
 | `run_voa_medqa.py` | Value_of_answer 실행기 (인자, 케이스 루프, 요약) |
 | `voa_method.py` | Value_of_answer 흐름 (질문 생성, 환자 응답, 정답 확신도, 채택·이월, 최종 답) |
 | `voa_prompts.py` | Value_of_answer 의 doctor_llm / sub_answer_llm 프롬프트 |
+| `run_cip_medqa.py` | C-IP(Conformal Information Pursuit) baseline 실행기. 공식 코드(`Conformal-IP-master/src/mediq`)를 불러 쓴다 (아래 "C-IP baseline" 절) |
+| `make_medqa_train.py` | MedQA 원본 `US/train.jsonl` → `dataset/medqa_train.jsonl` (C-IP 의 D_est. convo 형식) |
 | `hf_client.py` | 로컬 transformers 모델 호출기 (`chat`, `chat_logprobs`, C-IP 방식 확률 `class_token_probs`, 여러 스레드의 `chat` 을 묶는 배치 생성) |
 | `check_probs.py` | 모델별 라벨(A~D) 확률 점검. 로컬 모델은 C-IP 방식 확률(라벨 토큰 id, 프롬프트, logit 확률), API 모델은 logprobs 응답과 그 응답에서 뽑은 라벨 확률. 둘 다 logprob 방식 코드 경로도 점검 (예전 `check_local_probs.py` + `check_logprobs.py`) |
 | `requirements.txt` | 실행 패키지 전체 (API 모델, 로컬 모델 llama-3.1-8b / qwen2.5-7b / qwen3.5-9b, C-IP 비교, 분석) |
@@ -278,7 +280,7 @@ EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 
 
 | `--confidence_metric` | close | open |
 |---|---|---|
-| `switch_margin` (close 기본) | 예상 정답이 같으면 `max` 와 같음. 달라지면 `c_after(â) + [c_before(a*) - c_after(a*)]` (`a*` = t-1 예상 정답, `â` = t 예상 정답) | 쓸 수 없음 |
+| `switch_margin` (close 기본) | 예상 정답이 같으면 `max` 와 같음. 달라지면 `c_after(â) + [c_before(a*) - c_after(a*)]` (`a*` = t-1 예상 정답, `â` = t 예상 정답). **`entropy` 모드는 따로 계산** (아래) | 쓸 수 없음 |
 | `max` (open 기본) | `c_after(â) - c_before(a*)` (각 시점 예상 정답의 confidence) | 답 토큰 평균 확률(또는 verbalized 확률)의 차이 |
 | `mean` | `mean_k c_after(k) - mean_k c_before(k)`. **`entropy` 모드 전용** (= `[H(before) - H(after)] / 선택지 수`, 엔트로피 감소) | 쓸 수 없음 |
 
@@ -290,9 +292,14 @@ EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 
 - 같을 때: `delta = c(정보+qa) - c(정보)` (`max` 와 같음)
 - 다를 때: `delta = c(정보+qa) + [c(a*|정보) - c(a*|정보+qa)]`. 아래 예와 값 범위는 `c = p` 인 `logit` / `logprob` / `verbalized` 기준이다. 새 답의 확신도에 "QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양"을 더한 값이다. 예: A=1.00 → B=1.00(A=0.00) 이면 `max` 는 0 이지만 `switch_margin` 은 1.00 + 1.00 = 2.00, A=1.00 → B=0.61(A=0.39) 이면 -0.39 가 아니라 0.61 + 0.61 = 1.22.
 
-두 경우의 값 범위가 다르다. `c(정보) = P(a*|정보)` 이므로 다를 때의 delta 는 `c(정보)` 이상 2 이하이고, 같을 때의 delta 는 `1 - c(정보)` 이하다. 그래서 t-1 시점의 확신도가 0.5 를 넘으면 예상 정답을 바꾸는 후보가 유지하는 후보보다 항상 먼저 채택된다.
+`entropy` 모드의 `switch_margin` 은 `H = mean_k c(k) = -엔트로피 / 선택지 수` (클수록 확신) 로 계산한다.
 
-후보마다 `answer_changed`, `prev_answer`(= `a*`), `prev_answer_confidence_after`(= `c(a*|정보+qa)`), `prev_answer_confidence_drop` 을 기록하고, 로그에는 `답 변경 'A'→'B'` 로 표시한다. open 은 임의 문자열 `a*` 의 확률을 다시 구할 수 없어 `max` 를 쓰고 `answer_changed`(생성된 답 문자열 비교)만 기록한다.
+- 같을 때: `delta = H_t - H_{t-1}` (`mean` 과 같음, 엔트로피 감소)
+- 다를 때: `delta = H_t - [c_{t-1}(â) - c_t(â)] = [c_t(â) - c_{t-1}(â)] - 엔트로피_t / 선택지 수`. 바뀐 답 `â` 의 확신도 변화(`p·log p` 기준)가 t 시점의 평균 불확실성보다 크면 delta 가 양수가 되어 채택될 수 있다. `t_before_confidence` / `t_after_confidence` 에는 `H_{t-1}` / `H_t` 가 기록된다.
+
+`logit` / `logprob` / `verbalized` 에서 두 경우의 값 범위가 다르다. `c(정보) = P(a*|정보)` 이므로 다를 때의 delta 는 `c(정보)` 이상 2 이하이고, 같을 때의 delta 는 `1 - c(정보)` 이하다. 그래서 t-1 시점의 확신도가 0.5 를 넘으면 예상 정답을 바꾸는 후보가 유지하는 후보보다 항상 먼저 채택된다.
+
+후보마다 `answer_changed`, `prev_answer`(= `a*`), `prev_answer_confidence_after`(= `c(a*|정보+qa)`), `prev_answer_confidence_drop` 을 기록하고 (`entropy` 모드의 `switch_margin` 이 쓰는 `c_{t-1}(â)`, `c_t(â)` 는 `t_before.option_conf` 와 후보의 `option_conf` 에 있다), 로그에는 `답 변경 'A'→'B'` 로 표시한다. open 은 임의 문자열 `a*` 의 확률을 다시 구할 수 없어 `max` 를 쓰고 `answer_changed`(생성된 답 문자열 비교)만 기록한다.
 
 `max` 는 두 시점의 예상 정답이 달라도 각자의 confidence 를 비교한다. `entropy` 모드에서는 후보마다 `option_conf`(선택지별 `p·log p`)도 기록한다.
 어떤 지표로 고르든 후보마다 계산할 수 있는 지표의 값을 모두 `deltas` 에 기록하고, close 에서는 EIS 코드와 같은 값(`target_token` = t 예상 정답, `prob_before`, `prob_after`, `log_prob_gain`, `probability_ratio`)을 `target_gain` 에 기록한다. target 이 한쪽 `top_logprobs` 에 없으면 0 으로 계산하지 않고 `error` 로 남긴다.
@@ -418,3 +425,39 @@ C-IP 공식 코드(`compute_posteriors`, `get_class_probs_from_logits`)와 같�
 | `cip_predictor_system_prompt`, `cip_predictor_prompt` + `CIP_ANSWER_PREFILL` (로컬 모델, logit) | 초기 정보, 채택된 질문/응답, question, 선택지 → assistant 턴 `{"answer": "` 뒤 다음 토큰의 logit |
 | `answer_match_prompt` (open 채점용) | sub_answer_llm 의 자유 서술 답, 선택지 → 같은 뜻의 선택지 글자 또는 `NONE` |
 | 환자 | `medqa_prompts.simulator_prologue` / `simulator_prologue_tf` 를 그대로 사용 |
+
+## C-IP baseline (`run_cip_medqa.py`)
+
+VoA 와 같은 테스트 케이스(`medqa_test`)에서 C-IP(NeurIPS 2025)를 비교 기준으로 돌린다. 질문 후보 생성·질문 선택·엔트로피 상한·분위수 계산은 공식 코드(`Conformal-IP-master/src/mediq`)를 고치지 않고 불러 쓰고, 모델 호출과 데이터에 묶인 메서드만 하위 클래스에서 바꾼다 (바꾼 곳은 파일 머리의 설명 참고).
+
+```bash
+python make_medqa_train.py                     # (한 번만) dataset/medqa_train.jsonl 생성
+python run_cip_medqa.py --calibrate_only       # (선택) τ_k 만 먼저 구해 둔다
+python run_cip_medqa.py                        # llama-3.1-8b, test=medqa_test / est=medqa_train / cal=medqa_dev
+python run_cip_medqa.py --est_resample case --reuse_query_answers   # est 응답 생성을 줄여 빠르게
+python run_cip_medqa.py --mock --limit 6 --est_limit 60 --cal_limit 60
+./run_shell.sh -e cip -d medqa_test -m llama-3.1-8b
+```
+
+| 역할 | 옵션 | 기본 | 쓰임 |
+|---|---|---|---|
+| D_test | `--data` | `medqa_test` (1,273) | 테스트 케이스. 질문 후보 = atomic_facts 마다 질문 하나 |
+| D_cal | `--cal_data` | `medqa_dev` (1,272 중 1,258 사용) | 길이 k 마다 200건 복원추출 → 각 건의 `context[1:]` 문장 k 개(복원추출)를 기록으로 주고 정답 점수 -P(정답) 의 (1-alpha) 분위수 = -τ_k |
+| D_est | `--est_data` | `medqa_train` (10,178 중 10,155 사용) | 턴마다 12명을 뽑아 후보 질문에 자기 기록으로 답하게 한다 (temperature 0.5) → 예측 집합 크기로 엔트로피 상한 추정 |
+
+- 한 케이스: `context[0]` + question + 선택지 → 매 턴 사후확률 P(Y | 기록) → 상한이 가장 작은 질문 → 테스트 환자가 `--answer_type`(기본 `mean_tf`) 형식으로 답 → 후보가 떨어지거나 `--max_turn`(10) 이면 끝. 최종 답 = 마지막 사후확률의 argmax.
+- 확률은 VoA 의 `logit` 방식과 같은 프롬프트(`cip_predictor_*` + prefill)·같은 계산이라, predictor(`--model`)는 로컬 모델만 된다. 환자(`--patient_model`)는 API 모델도 된다.
+- τ 는 test 앞에서 한 번 구해 `results/cip_thresholds/` 에 두고 다시 쓴다. 파일에 표본별 P(정답)도 저장하므로 다른 alpha 의 τ 는 모델 호출 없이 나온다. `--quantile cip`(공식 코드의 `np.quantile(scores, 1-alpha, 'higher')`) 와 `conformal`(⌈(n+1)(1-alpha)⌉ 번째 값, Angelopoulos & Bates)은 (1-alpha)·n 이 정수이면 같은 값이다.
+- 공식 코드와 다르게 한 곳: 환자 응답이 3인칭 사실 문장이 아니라 VoA 의 Yes/No 형식 (기록에도 질문을 함께 적는다), est 온도 0.5 (공식 0.7), 보정 기록이 항상 k 개 (공식 코드는 문장 수가 k 보다 적은 케이스에서 기록이 짧아진다), est / cal / test 가 서로 다른 파일.
+- `medqa_train.jsonl` 은 4지선다판(`US/4_options`)의 선택지를 쓴다 (dev / test convo 와 같은 A~D). 원본 5지선다는 `python make_medqa_train.py --n_options 5` → `medqa_train_5options.jsonl`.
+- 비용: `medqa_test` 전체에서 est 환자 응답 생성이 약 83만 번(케이스당 평균 655번), 사후확률 계산도 같은 수다. `--est_resample case --reuse_query_answers` 는 약 15만 번(케이스당 115번)으로 줄지만 est 환자를 턴마다 새로 뽑는 원본과 달라진다.
+
+결과 (`results/cip_<data>_<answer_type>_a<alpha>_e<est 수>_t<max_turn>_<model>_<시각>/`): `summary.json` 에 VoA 와 같은 이름의 지표(`accuracy`, `mean_turns`, `mean_yes` / `mean_no` / `mean_not_recorded` 등)와 C-IP 지표가 있다.
+
+| 지표 | 뜻 |
+|---|---|
+| `accuracy_at_turn` | 질문 k 개 뒤의 정답률 (k = 0..max_turn. 먼저 끝난 케이스는 마지막 예측을 이어 씀) |
+| `coverage_at_turn`, `mean_set_size_at_turn`, `singleton_rate_at_turn` | 길이 k 기록에서 예측 집합 {y : P(y) >= τ_k} 가 정답을 포함한 비율(목표 1-alpha), 평균 크기, 크기 1 비율 |
+| `ip_agreement` | 같은 est 표본의 경험적 엔트로피(IP)로 골랐어도 같은 질문이었던 비율 |
+| `tie_rate` | 후보가 둘 이상인 선택 중 상한 최솟값이 동률이던 비율 (동률이면 목록의 앞 질문이 뽑힌다) |
+| `thresholds` | 쓴 τ_k (k = 0..max_turn) |

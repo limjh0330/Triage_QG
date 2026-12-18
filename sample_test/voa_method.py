@@ -14,7 +14,8 @@
        t_after_confidence  = 그 질문/응답을 하나 더했을 때의 확신도    (t 시점)
        delta_of_confidence = t_after_confidence - t_before_confidence
      (기본 지표 switch_margin: 예상 정답이 t-1 과 같으면 위 값 그대로, 달라지면 새 답의 확신도에
-      t-1 예상 정답의 확신도가 줄어든 양을 더한 값)
+      t-1 예상 정답의 확신도가 줄어든 양을 더한 값.
+      entropy 모드: 같으면 H_t - H_{t-1}, 달라지면 H_t - [c_{t-1}(y_t) - c_t(y_t)].  H = 선택지별 p·log p 의 평균)
      delta_of_confidence 가 최대인 질문을 채택해 정보에 더한다
   5. 채택되지 않은 후보는 answered_q 로 남아 다음 턴에 (늘어난 정보 기준으로) 다시 비교된다.
      answered_q 에는 환자 기록에 정보가 있어 답을 받은 질문만 들어간다 (not_recorded 질문은 채택되지 않으면 버린다)
@@ -505,10 +506,17 @@ def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, flo
     """(t_before_confidence, t_after_confidence, delta_of_confidence).  c(k) = 선택지별 confidence (option_conf)
 
     switch_margin : 예상 정답이 같은지 달라졌는지에 따라 나눠 계산한다  (close 전용, 기본값)
-                    같음   → c_after(â) - c_before(a*)                                  (= max 와 같음)
-                    달라짐 → c_after(â) + [c_before(a*) - c_after(a*)]                  (a* = t-1 예상 정답, â = t 예상 정답)
-                             즉 새 답의 확신도에, QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양을 더한 값.
-                             logit/logprob/verbalized 에서는 항상 c_before(a*) 이상 2 이하다 (같음의 경우는 1 - c_before(a*) 이하)
+                    (a* = t-1 예상 정답 y_{t-1}, â = t 예상 정답 y_t)
+                    logit / logprob / verbalized:
+                      같음   → c_after(â) - c_before(a*)                                (= max 와 같음)
+                      달라짐 → c_after(â) + [c_before(a*) - c_after(a*)]
+                               즉 새 답의 확신도에, QA 를 더하면서 t-1 예상 정답의 확신도가 줄어든 양을 더한 값.
+                               항상 c_before(a*) 이상 2 이하다 (같음의 경우는 1 - c_before(a*) 이하)
+                    entropy  (H = mean_k c(k) = -엔트로피 / 선택지 수. c(k) = p·log p 라 클수록 확신):
+                      같음   → H_after - H_before                                       (= mean 과 같음, 엔트로피 감소)
+                      달라짐 → H_after - [c_before(â) - c_after(â)]
+                               = [c_after(â) - c_before(â)] - 엔트로피_after / 선택지 수
+                               즉 바뀐 답 â 의 확신도 변화가 t 시점의 평균 불확실성보다 크면 delta > 0
     max           : 각 시점 예상 정답의 confidence  c_after(â) - c_before(a*)
                     (close: 선택지 글자 확률 (entropy 모드는 p·log p), open: 답 토큰 평균 확률 / verbalized 확률)
     mean          : 선택지별 confidence 의 평균  mean_k c_after(k) - mean_k c_before(k)   (close + entropy 모드 전용)
@@ -517,6 +525,13 @@ def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, flo
     if metric == "switch_margin":
         if before["option_conf"] is None or after["option_conf"] is None:
             raise ValueError("switch_margin 은 선택지별 confidence 가 있을 때(close)만 계산할 수 있습니다")
+        if before["mode"] == "entropy" and after["mode"] == "entropy":
+            b = sum(before["option_conf"].values()) / len(before["option_conf"])   # H_{t-1}
+            a = sum(after["option_conf"].values()) / len(after["option_conf"])     # H_t
+            if after["pred"] != before["pred"]:                    # 예상 정답이 달라짐: H_t - (바뀐 답 â 의 c 감소량)
+                new = after["pred"]
+                return b, a, a - (before["option_conf"][new] - after["option_conf"][new])
+            return b, a, a - b
         b, a = before["confidence"], after["confidence"]
         if after["pred"] != before["pred"]:                        # 예상 정답이 달라짐: 새 답의 확신도 + t-1 예상 정답의 확신도 감소량
             prev = before["pred"]
@@ -556,7 +571,8 @@ def answer_changed(before: dict, after: dict) -> bool:
 
 def prev_answer_shift(before: dict, after: dict) -> Tuple[Optional[float], Optional[float]]:
     """t-1 시점 예상 정답 a* 가 후보 QA 를 더한 정보에서 갖는 확신도와 그 감소량 (c_after(a*), c_before(a*) - c_after(a*)).
-    switch_margin 이 쓰는 값과 같다 (c = 선택지별 confidence). 선택지별 confidence 가 없으면(open) (None, None)."""
+    logit/logprob/verbalized 의 switch_margin 이 쓰는 값과 같다 (c = 선택지별 confidence. entropy 모드의 switch_margin 은
+    t 예상 정답의 값을 쓴다). 선택지별 confidence 가 없으면(open) (None, None)."""
     if before["option_conf"] is None or after["option_conf"] is None:
         return None, None
     a = before["pred"]

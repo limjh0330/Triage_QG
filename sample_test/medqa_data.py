@@ -6,6 +6,7 @@ ProMed no_train_demo 와 같은 규칙으로 정규화한다:
   * 환자가 답할 때 보는 정보 = facts_old + atomic_facts (앞의 "1. " 번호 제거, 같은 문장은 한 번만)
   * facts_old 가 없는 데이터(MediQ, triage 등)는 facts_old 자리에 atomic_facts(facts) 를 쓴다
     (환자의 기본 정보원이 facts_old 라서, 비어 있으면 환자가 아무것도 모르는 상태가 된다)
+  * atomic_facts 도 없는 데이터(medqa_train)는 context[1:] 의 문장을 사실로 쓴다
 
 --data 에는 경로 대신 아래 DATASETS 의 짧은 이름을 써도 된다.  python medqa_data.py  로 목록을 본다.
 """
@@ -28,6 +29,7 @@ DATASETS = {
     "medqa_dev":     "medqa_dev_convo.jsonl",                    # MedQA dev 전체 (1272)
     "medqa_dig":     "medqa_dev_convo_dig.jsonl",                # MedQA dev 중 진단 문항 (198)
     "medqa_test":     "medqa_test_convo.jsonl",                # MedQA test 전체 (1273)
+    "medqa_train":   "medqa_train.jsonl",                        # MedQA train (10178, make_medqa_train.py 로 생성. atomic_facts 없음)
     "mediq_dev":     "MediQ/all_dev_good.jsonl",                 # MediQ dev (1272)
     "mediq_test":    "MediQ/medqa_test_convo(mediQ).jsonl",      # MediQ test (1273)
     "triage_test":   "clean/triageagent_test_atomic_data.jsonl", # TriageAgent test (ESI, 77)
@@ -79,6 +81,7 @@ def normalize_record(r: dict) -> dict:
         "id": r.get("id"),
         "question": r.get("question") or r.get("atomic_question") or "What is the most likely diagnosis?",
         "initial_info": (ctx[0] if ctx else "").strip(),
+        "context": [str(x).strip() for x in ctx if str(x).strip()],      # 원문 문장 전체 (run_cip_medqa.py 의 보정 기록)
         "facts": facts,
         "facts_old": facts_old,
         "options": options,

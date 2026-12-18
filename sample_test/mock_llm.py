@@ -7,11 +7,15 @@ Value_of_answer (``run_voa_medqa.py --mock``) 용 태그(voa_*)도 여기에 있
 "... (not in record)?" 질문을 섞어 만들고, 환자는 뒤의 질문에 '기록에 없음'으로 답한다.
 정답 확신도는 지금까지의 질문/응답과 모순되지 않는 선택지에 확률을 몰아 준 분포로 흉내 낸다
 (close: 선택지 글자 토큰의 확률, open: 모순되지 않는 첫 선택지 이름을 답으로 내고 단어별 토큰 확률을 준다).
+
+C-IP (``run_cip_medqa.py --mock``) 용은 맨 아래의 CIPMockLLM 이다.
 """
 from __future__ import annotations
 
 import json
+import math
 import re
+import zlib
 from itertools import combinations
 from typing import Dict, List, Optional
 
@@ -173,3 +177,67 @@ class MockLLM:
     def _voa_match(self, messages, meta) -> str:
         """자유 서술 답 → 같은 이름의 선택지 글자 (없으면 NONE)."""
         return next((k for k, v in self.case["options"].items() if v.lower() in meta["answer"].lower()), "NONE")
+
+
+# ====================================================================== C-IP (run_cip_medqa.py --mock)
+CIP_QUESTION_HEAD = "Is the following in the record: "
+
+
+class CIPMockLLM:
+    """run_cip_medqa.py 의 세 호출을 흉내 낸다 (predictor 와 환자를 한 객체가 맡는다).
+
+    cip_convert                 사실 → 질문: "Is the following in the record: <사실>?"
+    cip_answer / cip_est_answer 환자: 질문 속 사실이 자기 기록(system 프롬프트의 '- ...' 줄)에 있으면 "Yes, <사실>",
+                                없으면 mean_tf 는 NO_INFO_REPLY, tf 는 "No."
+    class_token_probs           프롬프트 문자열에서 정해지는 가짜 logit. 문항(질문 + 선택지)마다 '쏠리는' 선택지가 하나 있고
+                                기록이 길어질수록, Yes 응답이 많을수록 그쪽으로 더 쏠린다 (정답과는 무관하다)."""
+
+    backend = "mock"
+
+    def __init__(self):
+        self.model = "mock"
+        self.n_calls = self.case_calls = 0
+
+    def start_case(self) -> None:
+        self.case_calls = 0
+
+    def stats(self) -> Dict[str, int]:
+        return {"calls": self.n_calls, "prompt_tokens": 0, "completion_tokens": 0}
+
+    def _count(self) -> None:
+        self.n_calls += 1
+        self.case_calls += 1
+
+    def chat(self, messages, max_tokens=None, temperature=None, tag="", meta=None) -> str:
+        self._count()
+        last = messages[-1]["content"]
+        if tag == "cip_convert":
+            fact = last.split("Medical fact:", 1)[1].strip()
+            return f"{CIP_QUESTION_HEAD}{fact.rstrip('.')}?"
+        system = messages[0]["content"]
+        record = [line[2:].strip() for line in system.splitlines() if line.startswith("- ")]
+        question = next(m["content"] for m in messages if m["role"] == "user")
+        asked = question[len(CIP_QUESTION_HEAD):].rstrip("?").strip().lower()
+        hit = next((f for f in record if f.rstrip(".").strip().lower() == asked), None)
+        if hit:
+            return f"Yes, {hit}"
+        return NO_INFO_REPLY if NO_INFO_REPLY in system else "No."
+
+    def class_token_probs(self, messages, prefill, classes, tag="", meta=None):
+        self._count()
+        user = messages[-1]["content"]
+        stem = user.split("Question:", 1)[-1]                       # 질문 + 선택지 (기록과 무관한 부분)
+        names = list(classes)
+        favored = names[zlib.crc32(stem.encode("utf-8")) % len(names)]
+        n_items = user.count("Patient's Answer:") + user.count("Patient's Fact:")
+        n_yes = user.count("Patient's Answer: Yes") + user.count("Patient's Fact:")
+        z = {}
+        for c in names:
+            noise = (zlib.crc32((user + "|" + c).encode("utf-8")) % 1000) / 1000.0    # 기록이 바뀌면 달라지는 값
+            z[c] = 2.0 * noise + (0.4 + 0.15 * n_items + 0.35 * n_yes if c == favored else 0.0)
+        total = sum(math.exp(v) for v in z.values())
+        probs = {c: math.exp(v) / total for c, v in z.items()}
+        order = sorted(names, key=lambda c: -z[c])
+        return {"probs": probs, "logits": dict(z), "logprobs": {c: math.log(p * 0.98) for c, p in probs.items()},
+                "ranks": {c: order.index(c) + 1 for c in names}, "mass": 0.98,
+                "token_ids": {c: i for i, c in enumerate(names)}, "top_token": order[0]}

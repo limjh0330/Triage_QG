@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test_all_info.py / run_voa_medqa.py / run_uot_medqa.py 를 여러 데이터셋 × 모델에 대해 한 번에 돌리는 실행기.
+# test_all_info.py / run_voa_medqa.py / run_uot_medqa.py / run_cip_medqa.py 를 여러 데이터셋 × 모델에 대해 한 번에 돌리는 실행기.
 #
 #   cd Triage-QG/sample_test
 #   ./run_shell.sh                                    # 아래 기본 설정 그대로 (데이터 × 모델 × 실험)
@@ -10,6 +10,7 @@
 #   ./run_shell.sh --voa_args "--answer_type mean_tf tf --max_turn 5"   # 실험별 인자를 통째로 바꿈
 #   ./run_shell.sh -e voa -- --min_turn 2             # '--' 뒤의 인자는 모든 실행기에 그대로 넘김
 #   ./run_shell.sh -e uot -m phi-3-small -j 8         # uot 케이스 8개를 동시에 진행 (로컬 모델은 배치 디코딩)
+#   ./run_shell.sh -e cip -d medqa_test -m llama-3.1-8b   # C-IP baseline (est=medqa_train, cal=medqa_dev. 로컬 모델만)
 #   ./run_shell.sh --mock -n 2                        # API·GPU 없이 세 실행기의 코드 경로만 점검
 #   ./run_shell.sh --dry_run                          # 실행할 명령만 출력
 #   ./run_shell.sh --list_data                        # 데이터셋 짧은 이름 목록
@@ -20,6 +21,8 @@
 # 데이터셋 (-d / --data): medqa_data.py 의 짧은 이름 또는 파일 경로. 공백으로 여러 개를 주면 차례로 돈다.
 #   sample8, medqa_dev, medqa_dig, mediq_dev, mediq_test, triage_test, triage_train, triage_all, mietic, mimic
 # 실험 (-e): all_info = test_all_info.py (context 전체 → 최종 답, 기초 성능) / voa = run_voa_medqa.py / uot = run_uot_medqa.py
+#   cip = run_cip_medqa.py (C-IP baseline. -d 는 테스트 데이터이고 est / cal 데이터는 --cip_args 의 --est_data / --cal_data.
+#   predictor 가 전체 logit 을 읽어야 해서 API 모델은 건너뛴다. 비용이 커서 기본 실험 목록에는 없다)
 # 모델 (-m): API 모델(gpt-6-luna 등) 또는 로컬 모델 별칭(llama-3.1-8b, qwen2.5-7b, phi-3-small, qwen3.5-9b), Hugging Face id, 모델 폴더.
 #   phi-3-small 에는 --trust_remote_code 를 자동으로 붙이고, 필요한 패키지(einops, tiktoken)가 없으면
 #   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: bash setup_phi3.sh 또는 pip install -r phi-3-small-requirements.txt.
@@ -58,6 +61,7 @@ STOP_ON_ERROR="${STOP_ON_ERROR:-0}"                    # 1 이면 한 실행이 
 ALL_INFO_ARGS="${ALL_INFO_ARGS:---context all --question_type close}"
 VOA_ARGS="${VOA_ARGS:---question_type close --n_sub_q 3 --max_turn 10 --answer_type mean_tf}"
 UOT_ARGS="${UOT_ARGS:---flow original --candidate_mode options --answer_type mean_tf}"
+CIP_ARGS="${CIP_ARGS:---answer_type mean_tf --max_turn 10 --alpha 0.2}"
 UOT_PARALLEL="${UOT_PARALLEL:-1}"                      # uot 에서 동시에 진행할 케이스 수 (--n_parallel)
 
 # ============================================================ 명령행 옵션
@@ -77,12 +81,13 @@ while [ $# -gt 0 ]; do
         --all_info_args)    ALL_INFO_ARGS="$2"; shift 2 ;;
         --voa_args)         VOA_ARGS="$2"; shift 2 ;;
         --uot_args)         UOT_ARGS="$2"; shift 2 ;;
+        --cip_args)         CIP_ARGS="$2"; shift 2 ;;
         -j|--uot_parallel)  UOT_PARALLEL="$2"; shift 2 ;;
         --mock)             MOCK=1; shift ;;
         --dry_run)          DRY_RUN=1; shift ;;
         --stop_on_error)    STOP_ON_ERROR=1; shift ;;
         --list_data)        "$PYTHON" medqa_data.py; return 0 ;;
-        -h|--help)          sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
+        -h|--help)          sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
         --)                 shift; EXTRA=("$@"); break ;;
         *) echo "알 수 없는 옵션: $1  (도움말: $0 -h)" >&2; return 2 ;;
     esac
@@ -91,7 +96,7 @@ done
 [ "$MOCK" = 1 ] && MODELS="mock"                       # mock 은 모델과 상관없으므로 실험마다 한 번씩만
 
 for e in $EXPS; do
-    script_of "$e" >/dev/null || { echo "알 수 없는 실험: $e  (all_info / voa / uot)" >&2; return 2; }
+    script_of "$e" >/dev/null || { echo "알 수 없는 실험: $e  (all_info / voa / uot / cip)" >&2; return 2; }
 done
 # 데이터 이름·경로를 실행 전에 모두 확인 (오타로 중간에 멈추지 않게)
 for data in $DATASETS; do
@@ -144,6 +149,13 @@ for data in $DATASETS; do
         log ""
         log "################ [$e] data=$data model=$model"
         log "\$ $(printf '%q ' "${cmd[@]}")"
+        if [ "$script" = run_cip_medqa.py ] && [ "$MOCK" != 1 ] && ! is_local_model "$model"; then
+            log "[run_shell] 건너뜀: cip 의 predictor 는 로컬 모델이어야 함 (전체 logit 필요): $model"
+            N_SKIP=$((N_SKIP + 1))
+            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "$model" \
+                "skip(api-model)" "-" "-" >> "$SUMMARY_TSV"
+            continue
+        fi
         if [ -n "$missing" ]; then
             log "[run_shell] 건너뜀: $model 에 필요한 패키지가 없음:$missing  →  pip install$missing"
             N_SKIP=$((N_SKIP + 1))
@@ -192,6 +204,7 @@ script_of() {
         all_info|allinfo|test_all_info) echo "test_all_info.py" ;;
         voa|run_voa_medqa)              echo "run_voa_medqa.py" ;;
         uot|run_uot_medqa)              echo "run_uot_medqa.py" ;;
+        cip|run_cip_medqa)              echo "run_cip_medqa.py" ;;
         *) return 1 ;;
     esac
 }
@@ -201,7 +214,13 @@ exp_args_of() {
         test_all_info.py) echo "$ALL_INFO_ARGS" ;;
         run_voa_medqa.py) echo "$VOA_ARGS" ;;
         run_uot_medqa.py) echo "$UOT_ARGS --n_parallel $UOT_PARALLEL" ;;
+        run_cip_medqa.py) echo "$CIP_ARGS" ;;
     esac
+}
+
+# 로컬(transformers) 모델인지: 별칭, org/name, 모델 폴더 (hf_client.is_local_model)
+is_local_model() {
+    "$PYTHON" -c "import sys, hf_client; sys.exit(0 if hf_client.is_local_model(sys.argv[1]) else 1)" "$1" 2>/dev/null
 }
 
 # 모델마다 꼭 필요한 인자

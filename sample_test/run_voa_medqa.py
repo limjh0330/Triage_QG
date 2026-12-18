@@ -19,6 +19,8 @@
      (확신도: close = 선택지 글자의 확률, open = 선택지 없이 생성한 답의 토큰 평균 확률)
      close 의 기본 지표 switch_margin 은 예상 정답이 t-1 시점과 달라진 후보에 대해
      t 시점 답의 확신도 + (t-1 예상 정답의 확신도가 줄어든 양) 을 delta 로 쓴다
+     (confidence_mode=entropy 이면 H = 선택지별 p·log p 의 평균으로 같으면 H_t - H_{t-1},
+      달라지면 H_t - [y_t 의 t-1 시점 p·log p - y_t 의 t 시점 p·log p])
   5. 채택되지 않은 yes/no 질문(answered_q)은 다음 턴에 다시 비교한다. not_recorded 질문은 이월하지 않는다
   6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈추고, 마지막 정보에서 sub_answer_llm 이 낸 예상 정답을
      최종 답으로 확정한다
@@ -93,7 +95,9 @@ def parse_args():
                    help="확신도 변화량(delta)을 계산하는 방식. delta 가 가장 큰 질문을 채택한다. "
                         "기본: close 는 switch_margin, open 은 max. "
                         "switch_margin: 예상 정답이 t-1 과 같으면 max 와 같고, 달라지면 "
-                        "t 답의 확신도 + t-1 예상 정답의 확신도 감소량 (close 전용) / "
+                        "t 답의 확신도 + t-1 예상 정답의 확신도 감소량. --confidence_mode entropy 이면 "
+                        "H = 선택지별 p·log p 의 평균으로, 같으면 H_t - H_{t-1}, 달라지면 "
+                        "H_t - [c_{t-1}(y_t) - c_t(y_t)] (y_t = t 예상 정답) (close 전용) / "
                         "max: 각 시점 예상 정답의 확신도 (close: 선택지 글자 확률, open: 답 토큰 평균 확률) / "
                         "mean: 선택지별 confidence 평균의 t-1 → t 변화 (close + --confidence_mode entropy 전용. "
                         "다른 모드는 확률 합이 1 이라 평균이 항상 1/선택지 수)")

@@ -473,7 +473,7 @@ class HFModel:
                     if hasattr(cache, "crop"):
                         x = torch.tensor([ids], dtype=torch.long, device=self.device)
                         out = self.model(input_ids=x, past_key_values=cache, use_cache=True)
-                        cache.crop(len(base))                                    # 프롬프트까지로 되돌린다
+                        cache.crop(-len(ids))       # 방금 붙인 토큰만 덜어 프롬프트까지로 되돌린다 (양수 길이는 최신 transformers 가 거부)
                         steps = [head] + list(torch.log_softmax(out.logits[0, :-1].float(), dim=-1))
                     else:
                         x = torch.tensor([base + ids], dtype=torch.long, device=self.device)

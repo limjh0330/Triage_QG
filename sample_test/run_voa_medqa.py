@@ -6,6 +6,9 @@
     python run_voa_medqa.py --question_type open # doctor_llm, sub_answer_llm 에게 선택지를 보여 주지 않음
     python run_voa_medqa.py --mock               # API 없이 코드 경로만 점검
     python run_voa_medqa.py --model llama-3.1-8b # 로컬 모델 (doctor / patient / sub_answer 가 한 모델을 공유, C-IP 방식 확률)
+    python run_voa_medqa.py --use_answer guess   # 환자에게 묻기 전에 Yes / No / Not_record 를 가정한 delta 의 평균으로 질문을 고름
+    python run_voa_medqa.py --use_answer q_prob  # 가정 응답의 delta 를 patient_llm 이 대화만 보고 낸 응답 확률로 가중
+    python run_voa_medqa.py --use_answer sampling --sampling_k 10   # 대화와 비슷한 sampling_data 환자 10명의 응답 비율로 가중
 
 데이터·환자·모델 호출은 run_uot_medqa.py 와 같고, 다음 질문을 고르는 방식만 다르다 (voa_method.py).
 
@@ -24,6 +27,17 @@
   5. 채택되지 않은 yes/no 질문(answered_q)은 다음 턴에 다시 비교한다. not_recorded 질문은 이월하지 않는다
   6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈추고, 마지막 정보에서 sub_answer_llm 이 낸 예상 정답을
      최종 답으로 확정한다
+
+--use_answer (3~5 단계에서 후보 질문의 delta 를 어떤 응답으로 계산하는가. 결과 폴더 이름에도 들어간다)
+  patient  (기본) 위 흐름 그대로: 후보마다 환자의 실제 응답을 먼저 받아 그 응답으로 delta 를 계산한다
+  guess    환자에게 묻지 않고 응답이 Yes / No / Not_record 인 경우를 각각 가정해 sub_answer_llm 의 확률로 delta 를 구하고,
+           그 평균을 질문의 delta 로 쓴다
+  q_prob   가정 응답별 delta 를 answerability 로 가중 평균한다. answerability = patient_llm 의 프롬프트에서 환자 기록 대신
+           지금까지의 대화(초기 정보 + 채택된 질문/응답)만 주고 이 질문을 했을 때 응답 종류별로 답할 확률
+  sampling 가정 응답별 delta 를 answerability 로 가중 평균한다. answerability = --sampling_data 에서 지금까지의 대화와 같은
+           단어가 가장 많이 겹치는 환자 --sampling_k 명에게 이 질문을 물었을 때 응답 종류별 비율
+  guess / q_prob / sampling 은 delta 가 가장 큰 질문 하나만 환자에게 실제로 묻고 그 응답을 정보에 더한다 (턴당 환자 질문 1개,
+  answered_q 이월 없음). 자세한 계산은 voa_method.py 머리의 설명과 converse_voa_expected 참고.
 """
 
 from __future__ import annotations
@@ -90,6 +104,24 @@ def parse_args():
     g.add_argument("--min_turn", type=int, default=0,
                    help="질문을 이 개수만큼 채택하기 전에는 doctor_llm 의 답변(조기 종료)을 허용하지 않음")
 
+    g.add_argument("--use_answer", choices=["patient", "guess", "q_prob", "sampling"], default="patient",
+                   help="후보 질문의 delta 를 계산할 때 쓰는 응답. "
+                        "patient: 후보마다 환자의 실제 응답을 먼저 받아 계산 (기존 방식) / "
+                        "guess: 묻지 않고 Yes / No / Not_record 를 각각 가정한 delta 의 평균 / "
+                        "q_prob: 가정 응답별 delta 를, patient_llm 이 환자 기록 없이 지금까지의 대화만 보고 낸 응답 확률로 가중 평균 "
+                        "(로컬 모델은 teacher forcing 으로 정확히, API 모델은 top_logprobs 에서 근사) / "
+                        "sampling: 가정 응답별 delta 를, 대화와 비슷한 --sampling_data 환자 --sampling_k 명의 응답 비율로 가중 평균. "
+                        "guess / q_prob / sampling 은 delta 가 가장 큰 질문 하나만 환자에게 실제로 묻는다 (tf 는 Yes / No 둘만 가정)")
+    g.add_argument("--sampling_data", default="medqa_train",
+                   help="--use_answer sampling: 표본 환자를 뽑을 데이터 (짧은 이름 또는 경로). 각 환자의 context 전체가 그 환자의 기록")
+    g.add_argument("--sampling_k", type=int, default=10,
+                   help="--use_answer sampling: 지금까지의 대화와 같은 단어가 가장 많이 겹치는 환자 수. "
+                        "질문 하나에 환자 응답을 이만큼 생성한다")
+    g.add_argument("--sampling_max_df", type=float, default=0.2,
+                   help="--use_answer sampling: sampling_data 환자 중 이 비율보다 많은 환자에게 나오는 단어(year, old, physician 같은 "
+                        "증례 상투어)는 겹친 단어 수를 셀 때 뺀다. 1.0 이면 빼지 않는다")
+    g.add_argument("--sampling_limit", type=int, default=None, help="--use_answer sampling: sampling_data 의 앞에서 N건만 (점검용)")
+
     g = ap.add_argument_group("정답 확신도 (sub_answer_llm)")
     g.add_argument("--confidence_metric", choices=["switch_margin", "max", "mean"], default=None,
                    help="확신도 변화량(delta)을 계산하는 방식. delta 가 가장 큰 질문을 채택한다. "
@@ -125,6 +157,8 @@ def parse_args():
                         "채택되면 그 응답을 정보에 넣어 예상 정답·최종 답을 계산한다. 채택되지 않은 not_recorded 질문은 "
                         "다음 턴으로 이월하지 않는다 (이월은 yes/no 질문만). tf 에서는 not_recorded 가 없어 효과 없음")
     args = ap.parse_args()
+    if args.sampling_k < 1:
+        ap.error("--sampling_k 는 1 이상이어야 합니다")
     if args.confidence_metric is None:
         args.confidence_metric = "switch_margin" if args.question_type == "close" else "max"
     if args.confidence_mode is not None:                      # 기본값은 모델을 알아야 정해지므로 main 에서 고른다
@@ -144,6 +178,10 @@ def summarize(records):
         return (sum(vals) / len(vals)) if vals else None
 
     deltas = [s["delta_of_confidence"] for r in records for s in r.get("selected_qa", [])]
+    # --use_answer guess / q_prob / sampling: 묻기 전에 계산한 delta 의 기댓값과, 실제로 물어본 질문들 (asked)
+    expected = [s["expected_delta_of_confidence"] for r in records for s in r.get("selected_qa", [])
+                if s.get("expected_delta_of_confidence") is not None]
+    asked = [t["asked"] for r in records for t in r.get("turns", []) if t.get("asked")]
     return {
         "n_cases": len(records), "n_errors": sum("error" in r for r in records),
         "accuracy": mean("correct"),                         # 최종 답 = 마지막 정보에서 sub_answer_llm 의 예상 정답
@@ -159,6 +197,13 @@ def summarize(records):
         "mean_initial_gold_prob": mean_known("initial_gold_prob"),      # close 전용
         "mean_final_gold_prob": mean_known("final_gold_prob"),
         "mean_delta_of_confidence_selected": (sum(deltas) / len(deltas)) if deltas else None,
+        # 아래 셋은 --use_answer guess / q_prob / sampling 전용 (patient 는 None)
+        #   채택된 질문의 delta 기댓값 평균 (위 값은 실제 응답으로 계산한 delta)
+        "mean_expected_delta_of_confidence_selected": (sum(expected) / len(expected)) if expected else None,
+        #   실제로 나온 응답 종류에 줬던 가중치의 평균 (응답 종류 예측이 맞은 정도. guess 는 1 / 응답 종류 수)
+        "mean_weight_on_real_label": (sum(a["weight_on_real_label"] for a in asked) / len(asked)) if asked else None,
+        #   물어본 질문 중 채택되지 않은(기록에 없던) 비율
+        "asked_not_adopted_rate": (sum(not a["adopted"] for a in asked) / len(asked)) if asked else None,
         "min_option_mass": min((r["min_option_mass"] for r in records if r.get("min_option_mass") is not None),
                                default=None),                           # close 전용
         "stop_reasons": dict(Counter(r.get("stop_reason") for r in records)),
@@ -168,6 +213,7 @@ def summarize(records):
 def main():
     args = parse_args()
     data_path = resolve_data_path(args.data)                 # 결과 폴더를 만들기 전에 파일부터 확인
+    sampling_path = resolve_data_path(args.sampling_data) if args.use_answer == "sampling" else None
     loaded = llm_client.load_env(args.env_file)
     model = args.model or os.getenv("UOT_MODEL") or llm_client.DEFAULT_MODEL
     effort = args.reasoning_effort if args.reasoning_effort is not None else os.getenv(
@@ -185,8 +231,15 @@ def main():
         problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
         if problem:
             raise SystemExit(f"설정 오류: {problem}")
-    exp =args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.answer_type}_{args.confidence_metric}_{args.confidence_mode}_{args.n_sub_q}_"
+    # 폴더 이름의 use_answer 자리: patient / guess / q_prob / sampling<k>
+    use_tag = args.use_answer + (str(args.sampling_k) if args.use_answer == "sampling" else "")
+    exp = args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.answer_type}_{args.confidence_metric}_"
+                            f"{args.confidence_mode}_{args.n_sub_q}_{use_tag}_"
                             f"{'inclNR_' if args.include_not_record else ''}{'mock' if args.mock else model_tag}")
+    if args.use_answer == "sampling":                         # 질문마다 표본 환자 sampling_k 명에게 묻는다 (재요청 여유 2배)
+        need = 2 * args.n_sub_q * args.sampling_k * args.max_turn + 100
+        if 0 < args.max_calls_per_case < need:
+            args.max_calls_per_case = need
     run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
@@ -235,12 +288,21 @@ def main():
         raise SystemExit(f"설정 오류: {e}")
     cases = load_cases(str(data_path), args.limit, args.ids)
     log(f"[data] {data_path}")
+    if args.use_answer == "sampling":
+        task.sampler = voa_method.PatientSampler(load_cases(str(sampling_path), args.sampling_limit), str(sampling_path),
+                                                 max_df=args.sampling_max_df)
+        if not len(task.sampler):
+            raise SystemExit(f"sampling_data 에 context 가 있는 케이스가 없습니다: {sampling_path}")
+        log(f"[sampling] {sampling_path} ({len(task.sampler)}명) | sampling_k={args.sampling_k} | 비교에서 뺀 흔한 단어 "
+            f"{len(task.sampler.common)}개 (max_df={args.sampling_max_df}) | 케이스당 호출 상한 {args.max_calls_per_case}")
+        if sampling_path == data_path:
+            log("[sampling] sampling_data 가 테스트 데이터와 같은 파일입니다: 첫 문장이 같은 환자(본인)는 표본에서 뺍니다")
     log(f"[run] {exp} | doctor={doctor.model} (T={args.doctor_temperature}) patient={patient.model} "
         f"(T={args.patient_temperature}) sub_answer={sub_answer.model} (T={args.sub_answer_temperature}) "
         f"reasoning_effort={(effort or '-') if 'api' in backends.values() else '-'} | cases={len(cases)} | "
         f"question_type={args.question_type} "
         f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
-        f"answer_type={args.answer_type} confidence={args.confidence_metric}/{task.confidence_mode}"
+        f"answer_type={args.answer_type} use_answer={use_tag} confidence={args.confidence_metric}/{task.confidence_mode}"
         + (f"(p: {task.entropy_source})" if task.confidence_mode == "entropy" else "")
         + (" include_not_record=True" if args.include_not_record else ""))
     uses_logit = task.confidence_mode == "logit" or (task.confidence_mode == "entropy" and task.entropy_source == "logit")
@@ -257,6 +319,9 @@ def main():
             log(f"  options: {case['options']}  (gold: {case['answer_idx']}. {case['answer']})")
             try:
                 rec = voa_method.converse_voa(task, case, log)
+            except voa_method.UseAnswerUnavailable as e:          # 모든 케이스에서 반복될 설정 문제 → 바로 멈춘다
+                log(f"  !! 설정 오류: {e}")
+                raise SystemExit(f"설정 오류: {e}")
             except (Exception, llm_client.BudgetExceeded) as e:   # 한 케이스 실패가 전체를 멈추지 않게
                 log(f"  !! 실패: {type(e).__name__}: {e}")
                 log_fh.write(traceback.format_exc())
@@ -275,7 +340,10 @@ def main():
                "model": doctor.model, "patient_model": patient.model, "sub_answer_model": sub_answer.model,
                "backend": backends,
                "reasoning_effort": effort, "method": "value_of_answer",
-               "question_type": args.question_type, "confidence_metric": args.confidence_metric,
+               "question_type": args.question_type, "use_answer": args.use_answer,
+               "sampling_data_path": str(sampling_path) if sampling_path else None,
+               "sampling_k": args.sampling_k if args.use_answer == "sampling" else None,
+               "confidence_metric": args.confidence_metric,
                "confidence_mode_used": task.confidence_mode,
                # entropy 모드에서 선택지 확률 p 를 읽은 방식 (로컬: logit, API: logprob). 다른 모드는 None
                "entropy_prob_source": task.entropy_source if task.confidence_mode == "entropy" else None,

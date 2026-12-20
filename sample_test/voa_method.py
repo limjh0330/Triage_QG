@@ -22,6 +22,21 @@
   6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈춘다.
      최종 답 = 마지막 정보에서 sub_answer_llm 이 낸 예상 정답 (doctor_llm 은 언제 멈출지만 정한다)
 
+--use_answer : 후보 질문의 delta_of_confidence 를 어떤 응답으로 계산하는가
+  patient (기본)  위 흐름 그대로. 후보마다 환자의 실제 응답을 먼저 받아 그 응답으로 delta 를 계산한다 (converse_voa)
+  guess / q_prob / sampling   환자에게 묻기 전에 delta 의 기댓값으로 질문을 고른다 (converse_voa_expected)
+      응답 종류 a ∈ {yes, no, not_recorded} (tf 는 yes, no) 마다 가정 응답("Yes." / "No." / 'No, that is not in my record.')을
+      정보에 더했을 때의 delta_a 를 구하고, 질문의 delta_of_confidence = Σ_a w_a · delta_a  (w = 응답 종류의 가중치, 합 1)
+        guess    : w_a = 1 / (응답 종류 수)                      세 경우의 단순 평균
+        q_prob   : w_a = patient_llm 이 환자 기록 대신 지금까지의 대화(초기 정보 + 채택된 질문/응답)만 보고
+                         이 질문에 그 종류의 응답을 낼 확률        질문의 answerability 를 대화만으로 추정
+        sampling : w_a = sampling_data 에서 지금까지의 대화와 같은 단어가 가장 많이 겹치는 환자 sampling_k 명에게
+                         이 질문을 물었을 때 그 종류의 응답이 나온 비율 (각 환자는 자기 context 를 기록으로 답한다)
+      not_recorded 응답은 --include_not_record 가 아니면 정보에 넣지 않으므로 그 경우의 delta 는 0 이다 (정보가 그대로).
+      delta 가 가장 큰 질문 하나만 환자에게 실제로 묻고, 그 실제 응답을 정보에 더한다 (턴당 환자 질문 1개).
+      실제 응답이 not_recorded 이면 (--include_not_record 가 아닐 때) 채택하지 않고 no_recorded 목록에 넣는다.
+      질문을 묻기 전에 고르므로 answered_q 이월은 없다 (매 턴 n_sub_q 개를 새로 만든다).
+
 정답 확신도 (answer_confidence) — EIG / EIS 참고 코드의 get_log_probs 처럼 sub_answer_llm 의 logprobs 를 읽는다
   prior     = sub_answer 프롬프트 + 지금까지의 정보 + question          → 다음 토큰 분포 (t_before)
   posterior = sub_answer 프롬프트 + 지금까지의 정보 + 후보 QA + question → 다음 토큰 분포 (t_after)
@@ -39,9 +54,11 @@
 """
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import re
+from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
 import medqa_prompts as MP            # 환자 프롬프트 (UoT 실험과 동일)
@@ -58,6 +75,13 @@ MODES = ("logit", "logprob", "verbalized", "entropy")       # --confidence_mode:
 OPTION_MODES = ("logit", "entropy")                         # 선택지 글자의 확률이 있어야 하는 방식 (close 전용)
 ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 answered_q 로 이월된다
                                       # (후보는 이 둘. --include_not_record 이면 그 턴의 not_recorded 질문도 후보)
+USE_ANSWER = ("patient", "guess", "q_prob", "sampling")    # --use_answer: 후보 질문의 delta 를 계산할 때 쓰는 응답
+# guess / q_prob / sampling 이 응답 종류마다 가정하는 환자 응답 (환자 프롬프트가 요구하는 형식의 가장 짧은 꼴)
+HYPOTHETICAL_ANSWER = {"yes": "Yes.", "no": "No.", "not_recorded": MP.NO_INFO_REPLY}
+
+
+class UseAnswerUnavailable(RuntimeError):
+    """--use_answer 방식에 필요한 것(patient_llm 의 logprobs 등)을 쓸 수 없을 때. 케이스마다 반복될 오류라 실행을 멈춘다."""
 
 
 # ====================================================================== 설정 묶음 + 현재 케이스 상태
@@ -74,6 +98,13 @@ class VoATask:
         # --include_not_record: not_recorded 응답을 받은 질문도 그 턴의 후보로 비교하고, 채택되면 정보에 넣는다 (이월은 안 함)
         self.include_not_record = bool(getattr(args, "include_not_record", False))
         self.patient_sources = list(args.patient_sources)
+        # --use_answer: patient = 환자의 실제 응답으로 후보를 비교 / guess, q_prob, sampling = 묻기 전에 delta 의 기댓값으로 비교
+        self.use_answer = getattr(args, "use_answer", None) or "patient"
+        if self.use_answer not in USE_ANSWER:
+            raise ValueError(f"unknown use_answer: {self.use_answer} (가능한 값: {', '.join(USE_ANSWER)})")
+        self.sampling_k = int(getattr(args, "sampling_k", None) or 10)      # sampling: 응답 비율을 셀 환자 수
+        self.sampler: Optional["PatientSampler"] = None   # sampling: 실행기가 sampling_data 를 읽어 넣는다
+        self._answer_cache: Dict[tuple, object] = {}      # sampling: (표본 환자, 질문) 응답, 턴의 표본 환자 목록
         self.confidence_metric = args.confidence_metric  # switch_margin | max | mean
         # 선택지별 confidence 를 정하는 방식: logit | logprob | verbalized | entropy (run_voa_medqa.py 는 이 넷만 받는다).
         # auto 는 test_all_info.py 용으로만 남겨 둔다: 로컬 모델 + close 이면 logit, 그 외에는 logprob 을 쓰고
@@ -108,6 +139,7 @@ class VoATask:
         self.case = case
         self.notes = []
         self._conf_cache = {}
+        self._answer_cache = {}
         for c in self.clients():
             c.start_case()
             if hasattr(c, "set_case"):
@@ -177,17 +209,24 @@ def answer_label(answer: str, answer_type: str) -> str:
     return m.group(1).lower() if m else "other"
 
 
-def get_patient_response(task: VoATask, question: str) -> Tuple[str, str]:
-    """환자 기록만 보고 Yes/No 로 시작해 답한다. 반환: (응답, 라벨)."""
-    facts = "\n".join(f"- {f}" for f in task.patient_facts())
-    tf = task.answer_type == "tf"
-    system = (MP.simulator_prologue_tf.format(facts=facts) if tf
+def patient_messages(task: VoATask, question: str, record: List[str]) -> List[Dict[str, str]]:
+    """환자 프롬프트 (system = 기록, user = 의사의 질문). record = 환자가 보는 문장 목록."""
+    facts = "\n".join(f"- {f}" for f in record)
+    system = (MP.simulator_prologue_tf.format(facts=facts) if task.answer_type == "tf"
               else MP.simulator_prologue.format(facts=facts, no_info_reply=MP.NO_INFO_REPLY))
-    msgs = [{"role": "system", "content": system}, {"role": "user", "content": question}]
-    ans = task.patient_llm.chat(msgs, max_tokens=300, tag="patient").strip()
+    return [{"role": "system", "content": system}, {"role": "user", "content": question}]
+
+
+def get_patient_response(task: VoATask, question: str, record: Optional[List[str]] = None,
+                         tag: str = "patient") -> Tuple[str, str]:
+    """환자 기록만 보고 Yes/No 로 시작해 답한다. 반환: (응답, 라벨).
+    record 를 주면 테스트 환자의 기록 대신 그 문장들을 기록으로 쓴다 (use_answer=sampling 의 표본 환자)."""
+    tf = task.answer_type == "tf"
+    msgs = patient_messages(task, question, task.patient_facts() if record is None else record)
+    ans = task.patient_llm.chat(msgs, max_tokens=300, tag=tag).strip()
     if ans and answer_label(ans, task.answer_type) == "other":        # Yes/No 로 시작하지 않으면 한 번 더 요청
         msgs += [{"role": "assistant", "content": ans}, {"role": "user", "content": MP.patient_format_reminder}]
-        ans = task.patient_llm.chat(msgs, max_tokens=300, tag="patient").strip() or ans
+        ans = task.patient_llm.chat(msgs, max_tokens=300, tag=tag).strip() or ans
     ans = ans or ("No." if tf else MP.NO_INFO_REPLY)
     return ans, answer_label(ans, task.answer_type)
 
@@ -676,6 +715,8 @@ def _fmt_conf(conf: dict) -> str:
 
 # ====================================================================== 한 케이스
 def converse_voa(task: VoATask, case: dict, log) -> dict:
+    if task.use_answer != "patient":          # guess / q_prob / sampling: 묻기 전에 delta 의 기댓값으로 고른다
+        return converse_voa_expected(task, case, log)
     task.start_case(case)
     gold = case["answer_idx"]
     metric = task.confidence_metric
@@ -792,6 +833,15 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
         log(f"        answered_q {len(answered_q)}개 이월, no_recorded 누적 {len(no_recorded)}개")
         turns.append(turn)
 
+    return _finish_case(task, case, log, info=info, answered_q=answered_q, no_recorded=no_recorded, turns=turns,
+                        all_qa=all_qa, trace=trace, before=before, stop=stop, doctor_answer=doctor_answer,
+                        answer_turn=answer_turn)
+
+
+def _finish_case(task: VoATask, case: dict, log, *, info, answered_q, no_recorded, turns, all_qa, trace, before,
+                 stop, doctor_answer, answer_turn, extra: Optional[dict] = None) -> dict:
+    """한 케이스의 마무리 (converse_voa / converse_voa_expected 공통): 최종 답을 정하고 기록을 만든다."""
+    gold, metric = case["answer_idx"], task.confidence_metric
     # ---- 6. 최종 답 = 마지막 정보에서 sub_answer_llm 이 낸 예상 정답.
     #         doctor_llm 은 언제 멈출지만 정하고, doctor_llm 이 ANSWER 로 낸 답은 비교용으로만 기록한다
     final_answer = before["pred"]
@@ -808,6 +858,7 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
         "id": case["id"], "method": "value_of_answer",
         "question_type": task.question_type, "confidence_metric": metric, "confidence_mode": task.confidence_mode,
         "answer_type": task.answer_type, "include_not_record": task.include_not_record,
+        "use_answer": task.use_answer,
         "n_sub_q": task.n_sub_q, "max_turn": task.max_turn,
         "initial_info": case["initial_info"], "question": case["question"], "options": case["options"],
         "answer_idx": gold, "target": case["answer"],
@@ -832,9 +883,347 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
         "min_option_mass": _r(min(masses)) if masses else None,
         "notes": list(task.notes), "llm_calls": task.case_calls(),
     }
+    rec.update(extra or {})
     log(f"  stop={stop}  turns={len(turns)}  selected={len(info)}  asked={len(all_qa)} "
         f"(yes {rec['n_yes']} / no {rec['n_no']} / not_recorded {rec['n_not_recorded']})  "
         f"최종 답={prediction} (sub_answer {final_answer!r})"
         + (f"  doctor={doctor_answer!r}" if doctor_answer is not None else "")
         + f"  gold={gold}  {'O' if rec['correct'] else 'X'}")
     return rec
+
+
+# ====================================================================== use_answer = guess / q_prob / sampling
+# 환자에게 묻기 전에, 응답 종류마다 가정 응답을 넣어 본 delta 의 가중 평균으로 질문을 고른다.
+def answer_labels(task: VoATask) -> Tuple[str, ...]:
+    """환자 응답의 종류. mean_tf: yes / no / not_recorded,  tf: yes / no."""
+    return ("yes", "no") if task.answer_type == "tf" else ("yes", "no", "not_recorded")
+
+
+def _uniform(labels) -> Dict[str, float]:
+    return {a: 1.0 / len(labels) for a in labels}
+
+
+# ---------------------------------------------------------------------- q_prob: 대화만 본 patient_llm 의 응답 확률
+def dialogue_record(task: VoATask, info) -> List[str]:
+    """지금까지의 대화 = 초기 정보 + 채택된 질문/응답. q_prob 에서 환자 프롬프트의 {facts} 자리에 환자 기록 대신 들어간다."""
+    c0 = task.case["initial_info"]
+    return ([c0] if c0 else []) + [f"Doctor: {q} Patient: {a}" for q, a in info]
+
+
+def _yes_no(token: str) -> Optional[str]:
+    t = re.sub(r"[^A-Za-z]", "", token or "").lower()
+    return t if t in ("yes", "no") else None
+
+
+def _yes_no_from_positions(text: str, positions: List[dict], answer_type: str) -> Tuple[float, float, float, str]:
+    """chat_logprobs 결과(API 모델) → (P(Yes 로 시작), P(No 로 시작), P(not_recorded | No 로 시작), 그 값을 얻은 방식).
+
+    Yes / No 는 응답의 첫 Yes·No 토큰 위치의 top_logprobs 에서 읽는다. 'No' 뒤가 기록 내용('No, <내용>')인지
+    'No, that is not in my record.' 인지는 한 토큰으로 갈리지 않으므로 생성된 경로에서 근사한다
+      path    : 생성이 No 로 시작함 → NO_INFO_REPLY 를 따라간 토큰들의 확률 곱. 경로가 갈라진 위치에서는
+                top_logprobs 에 있는 NO_INFO_REPLY 쪽 토큰의 확률을 곱하고 멈춘다 (목록에 없으면 0)
+      assumed : 생성이 Yes 로 시작해 No 뒤를 볼 수 없음 → 0.5 로 둔다
+      text    : Yes·No 토큰을 찾지 못함 → 생성된 응답의 라벨에 확률 1"""
+    start = next((i for i, pos in enumerate(positions) if any(_yes_no(tok) for tok in pos["top"])), None)
+    if start is None:
+        label = answer_label(text, answer_type)
+        return float(label == "yes"), float(label in ("no", "not_recorded")), float(label == "not_recorded"), "text"
+    p_yes = sum(p for tok, p in positions[start]["top"].items() if _yes_no(tok) == "yes")
+    p_no = sum(p for tok, p in positions[start]["top"].items() if _yes_no(tok) == "no")
+    if _yes_no(positions[start]["token"]) != "no":
+        return p_yes, p_no, 0.5, "assumed"
+    share, prefix = 1.0, "No"
+    for pos in positions[start + 1:]:
+        rest = MP.NO_INFO_REPLY[len(prefix):]
+        if not rest:
+            break
+        tok = pos["token"]
+        if tok and rest.startswith(tok):
+            share *= pos["prob"]
+            prefix += tok
+            continue
+        share *= max((p for t, p in pos["top"].items() if t and rest.startswith(t)), default=0.0)
+        break
+    return p_yes, p_no, share, "path"
+
+
+def q_prob_weights(task: VoATask, info, question: str) -> Tuple[Dict[str, float], dict]:
+    """use_answer=q_prob: 환자 기록 없이 지금까지의 대화만 본 patient_llm 이 이 질문에 응답 종류별로 답할 확률.
+
+    환자 프롬프트(simulator_prologue)의 {facts} 에 환자 기록 대신 dialogue_record(초기 정보 + 채택된 질문/응답)를 넣고
+    질문을 의사의 말로 준 뒤, 응답이 Yes / No / 'No, that is not in my record.' 로 시작할 확률을 읽는다.
+      로컬 모델 : 세 문자열이 응답의 시작으로 나올 확률을 teacher forcing 으로 정확히 구한다 (score_continuations)
+                  P(yes) = P("Yes"),  P(not_recorded) = P(NO_INFO_REPLY 전체),  P(no) = P("No") - P(not_recorded)
+      API 모델  : 응답을 한 번 생성하고 top_logprobs 에서 읽는다 (_yes_no_from_positions 의 근사)
+    세 값을 합 1 로 정규화한 것이 가중치다. tf 는 P(yes), P(no) = P("No") 둘만 쓴다."""
+    labels = answer_labels(task)
+    msgs = patient_messages(task, question, dialogue_record(task, info) or [P.NOTHING_YET])
+    llm = task.patient_llm
+    meta = {"qa": list(info), "question": question}
+    if hasattr(llm, "score_continuations"):
+        rows = llm.score_continuations(msgs, ["Yes", "No", MP.NO_INFO_REPLY], tag="voa_q_prob", meta=meta)
+        p_yes, p_no, p_nr = (math.exp(r["logprob"]) for r in rows)
+        source = "continuation"
+    else:
+        try:
+            text, positions = llm.chat_logprobs(msgs, max_tokens=LOGPROB_MAX_TOKENS, top_logprobs=task.top_logprobs,
+                                                tag="voa_q_prob", meta=meta)
+        except LogprobsUnsupported as e:
+            raise UseAnswerUnavailable(
+                f"use_answer=q_prob 는 patient_llm 의 logprobs 가 필요합니다 (logprobs 를 주는 모델이나 로컬 모델을 "
+                f"--patient_model 로 쓰거나 --use_answer guess / sampling 을 쓰세요): {e}") from e
+        p_yes, p_no, share, source = _yes_no_from_positions(text, positions, task.answer_type)
+        p_nr = p_no * share
+    p_nr = min(p_nr, p_no)
+    mass = {"yes": p_yes, "no": p_no} if task.answer_type == "tf" else \
+           {"yes": p_yes, "no": p_no - p_nr, "not_recorded": p_nr}
+    total = sum(mass.values())
+    if total <= 0:
+        task.notes.append(f"q_prob: Yes/No 확률을 읽지 못함 → 균등 가중치: {question}")
+        return _uniform(labels), {"source": source, "answer_mass": 0.0}
+    # answer_mass = 응답이 Yes 또는 No 로 시작할 확률 (낮으면 환자 형식을 벗어난 응답이 나올 가능성이 큼)
+    return {a: mass[a] / total for a in labels}, {"source": source, "answer_mass": _r(total)}
+
+
+# ---------------------------------------------------------------------- sampling: 비슷한 환자들의 응답 비율
+_WORD = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset("""
+a an the and or but if of to in on at by for with without from as is are was were be been being has have had do does did
+not no yes this that these those it its he she his her him they them their you your i my me we our us there here which who
+whom what when where why how than then so such can could may might will would should about into over under after before
+during between up down out off again also only very more most other some any each both all own same too
+patient patients doctor record recorded""".split())
+
+
+def content_words(text: str) -> set:
+    """비교에 쓰는 단어 집합: 소문자 영숫자 단어 중 한 글자 단어와 기능어(_STOPWORDS)를 뺀 것."""
+    return {w for w in _WORD.findall((text or "").lower()) if len(w) > 1 and w not in _STOPWORDS}
+
+
+class PatientSampler:
+    """use_answer=sampling 의 표본 환자 풀 (sampling_data 의 케이스들).
+
+    similarity(대화, 환자) = 지금까지의 대화에 나온 단어 중 그 환자의 context 에도 나오는 단어의 수 (서로 다른 단어 기준).
+    동률이면 context 가 짧은 환자, 그다음 파일에서 앞에 있는 환자가 먼저다.
+    max_df: 풀의 환자 중 이 비율보다 많은 환자에게 나오는 단어(year, old, physician, examination 같은 증례 상투어)는
+    비교에서 뺀다. 빼지 않으면 겹친 단어 수가 이런 단어로 채워져 증상과 무관한 환자가 뽑힌다. 1.0 이면 빼지 않는다."""
+
+    def __init__(self, cases: List[dict], source: str = "", max_df: float = 0.2):
+        self.source, self.max_df = source, max_df
+        self.rows = []
+        for c in cases:
+            record = list(c.get("context") or ([c["initial_info"]] if c.get("initial_info") else []) + list(c["facts"]))
+            if record:
+                self.rows.append({"id": c["id"], "record": record, "words": content_words(" ".join(record)),
+                                  "first": _norm(record[0])})
+        df = Counter(w for r in self.rows for w in r["words"])
+        self.common = {w for w, n in df.items() if n > max_df * len(self.rows)} if max_df < 1 else set()
+        for r in self.rows:
+            r["words"] -= self.common
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def top_k(self, text: str, k: int, exclude_first: Optional[str] = None) -> List[Tuple[dict, int]]:
+        """대화 text 와 겹치는 단어가 많은 환자 k 명 [(환자, 겹친 단어 수)]. exclude_first = 첫 문장이 이 값과 같은 환자는 뺀다
+        (sampling_data 에 테스트 환자 본인이 들어 있을 때)."""
+        words = content_words(text) - self.common
+        scored = ((len(words & r["words"]), -len(r["words"]), -i) for i, r in enumerate(self.rows)
+                  if r["first"] != exclude_first)
+        return [(self.rows[-neg_i], n_same) for n_same, _, neg_i in heapq.nlargest(k, scored)]
+
+
+def sampled_patients(task: VoATask, info) -> List[Tuple[dict, int]]:
+    """이번 턴의 표본 환자 (지금까지의 대화 = 초기 정보 + 채택된 질문/응답 기준). 같은 정보에서는 한 번만 고른다."""
+    if task.sampler is None:
+        raise UseAnswerUnavailable("use_answer=sampling 에는 sampling_data 가 필요합니다 (task.sampler 가 비어 있음)")
+    key = ("sampled", tuple(info))
+    if key not in task._answer_cache:
+        text = " ".join([task.case["initial_info"]] + [f"{q} {a}" for q, a in info])
+        task._answer_cache[key] = task.sampler.top_k(text, task.sampling_k, _norm(task.case["initial_info"]))
+    return task._answer_cache[key]
+
+
+def sampling_weights(task: VoATask, info, question: str) -> Tuple[Dict[str, float], dict]:
+    """use_answer=sampling: 표본 환자 sampling_k 명이 자기 context 를 기록으로 이 질문에 답했을 때의 응답 종류별 비율.
+    Yes/No 형식을 벗어난 응답(other)은 세지 않는다. 같은 (표본 환자, 질문) 은 케이스 안에서 한 번만 묻는다."""
+    labels = answer_labels(task)
+    rows = sampled_patients(task, info)
+    counts: Counter = Counter()
+    for row, _ in rows:
+        key = ("answer", row["id"], question)
+        if key not in task._answer_cache:
+            task._answer_cache[key] = get_patient_response(task, question, record=row["record"],
+                                                           tag="voa_sample_patient")
+        counts[task._answer_cache[key][1]] += 1
+    n = sum(counts[a] for a in labels)
+    detail = {"n_sampled": len(rows), "counts": {a: counts[a] for a in labels}, "n_other": counts["other"],
+              "sample_ids": [row["id"] for row, _ in rows], "sample_overlap": [n_same for _, n_same in rows]}
+    if n == 0:
+        task.notes.append(f"sampling: 표본 환자의 응답을 얻지 못함 → 균등 가중치: {question}")
+        return _uniform(labels), detail
+    return {a: counts[a] / n for a in labels}, detail
+
+
+def answer_weights(task: VoATask, info, question: str) -> Tuple[Dict[str, float], dict]:
+    """이 질문에 응답 종류별 응답이 나올 가중치 (합 1) 와 그 근거."""
+    if task.use_answer == "guess":
+        return _uniform(answer_labels(task)), {}
+    if task.use_answer == "q_prob":
+        return q_prob_weights(task, info, question)
+    if task.use_answer == "sampling":
+        return sampling_weights(task, info, question)
+    raise ValueError(f"answer_weights: use_answer={task.use_answer}")
+
+
+def expected_candidate(task: VoATask, info, before: dict, question: str) -> dict:
+    """묻기 전의 질문 평가: 응답 종류마다 가정 응답을 정보에 더한 확신도와 delta, 그리고 가중 평균.
+
+    가중치가 0 인 응답 종류는 계산하지 않는다. not_recorded 는 --include_not_record 가 아니면 정보에 들어가지 않으므로
+    sub_answer_llm 을 부르지 않고 '변화 없음'(after = before, delta 0) 으로 둔다."""
+    weights, detail = answer_weights(task, info, question)
+    branches, exp_after, exp_delta, p_change = {}, 0.0, 0.0, 0.0
+    for label, w in weights.items():
+        if w <= 0:
+            continue
+        kept = label != "not_recorded" or task.include_not_record       # 이 응답을 받으면 정보에 넣는가
+        after = answer_confidence(task, info + [(question, HYPOTHETICAL_ANSWER[label])]) if kept else before
+        _, a, d = confidence_delta(before, after, task.confidence_metric)
+        changed = answer_changed(before, after)
+        branches[label] = {"weight": w, "kept": kept, "after": after, "t_after_confidence": a,
+                           "delta_of_confidence": d, "changed": changed}
+        exp_after += w * a
+        exp_delta += w * d
+        p_change += w * changed
+    return {"question": question, "weights": weights, "weight_detail": detail, "branches": branches,
+            "t_after_confidence": exp_after, "delta_of_confidence": exp_delta, "p_answer_change": p_change}
+
+
+def converse_voa_expected(task: VoATask, case: dict, log) -> dict:
+    """use_answer = guess / q_prob / sampling 의 한 케이스.
+
+    매 턴: doctor_llm 이 질문 n_sub_q 개 생성 → 질문마다 delta 의 기댓값(expected_candidate) → 가장 큰 질문 하나를
+    환자에게 실제로 물음 → 실제 응답이 yes/no (또는 --include_not_record 의 not_recorded) 이면 정보에 더한다.
+    기록의 모양은 converse_voa 와 같고, 후보에는 응답 종류별 가중치·가정 응답의 결과(expected)가,
+    물어본 질문에는 실제 응답으로 계산한 값(realized)이 더 들어간다."""
+    task.start_case(case)
+    gold = case["answer_idx"]
+    metric = task.confidence_metric
+
+    info: List[Tuple[str, str]] = []          # 채택된 (질문, 실제 응답)
+    no_recorded: List[str] = []               # 물어봤지만 환자 기록에 없던 질문 (다시 묻지 않는다)
+    turns: List[dict] = []
+    all_qa: List[dict] = []                   # 환자에게 실제로 물어본 질문/응답 (턴당 하나)
+    stop, doctor_answer, answer_turn = "max_turn", None, None
+
+    before = answer_confidence(task, info)
+    trace = [dict(turn=0, **_conf_record(before, gold))]
+    log(f"  [0] 예상 정답 {before['pred']!r} (confidence {before['confidence']:.3f})  {_fmt_conf(before)}")
+
+    for t in range(1, task.max_turn + 1):
+        # ---- 2. 새 질문 생성 (또는 답변 결정). 이월이 없어 매 턴 n_sub_q 개를 만든다
+        gen = generate_sub_questions(task, info, [], no_recorded, task.n_sub_q,
+                                     allow_answer=len(info) >= task.min_turn)
+        if gen["answer"] is not None:
+            stop, doctor_answer, answer_turn = "doctor_sufficient", gen["answer"], t
+            log(f"  [{t}] doctor_llm: 판단하기 충분 → ANSWER: {doctor_answer}")
+            break
+        if not gen["questions"]:
+            stop = "no_question"
+            log(f"  [{t}] doctor_llm 이 새 질문을 만들지 못함 → 종료")
+            break
+
+        # ---- 3. 질문마다 묻기 전의 평가 (응답 종류별 가중치 × 가정 응답의 delta)
+        rows = [expected_candidate(task, info, before, q) for q in gen["questions"]]
+        best = max(rows, key=lambda r: r["delta_of_confidence"])            # 동률이면 먼저 나온 질문
+        t_before_confidence = confidence_delta(before, before, metric)[0]
+
+        # ---- 4. 고른 질문 하나만 환자에게 실제로 묻는다
+        question = best["question"]
+        answer, label = get_patient_response(task, question)
+        qa = {"question": question, "answer": answer, "label": label}
+        all_qa.append(qa)
+        adopted = label in ANSWERED or (label == "not_recorded" and task.include_not_record)
+        after = answer_confidence(task, info + [(question, answer)]) if adopted else before
+        _, real_after, real_delta = confidence_delta(before, after, metric)
+        real_changed = answer_changed(before, after)
+        asked = {"question": question, "answer": answer, "label": label, "adopted": adopted,
+                 "expected_delta_of_confidence": _r(best["delta_of_confidence"]),
+                 "delta_of_confidence": _r(real_delta),               # 실제 응답으로 계산한 값 (채택하지 않으면 0)
+                 "answer_weights": {a: _r(w) for a, w in best["weights"].items()},
+                 "weight_on_real_label": _r(best["weights"].get(label, 0.0)),   # 실제로 나온 응답 종류에 줬던 가중치
+                 "answer_changed": real_changed}
+
+        turn = {
+            "turn": t, "use_answer": task.use_answer, "n_answered_q_carried": 0, "n_new_requested": task.n_sub_q,
+            "t_qa": [qa],
+            "t_before": dict(_conf_record(before, gold), t_before_confidence=_r(t_before_confidence)),
+            "candidates": [{
+                "question": r["question"],
+                "answer": answer if r is best else None, "label": label if r is best else None,   # 묻지 않은 질문은 None
+                "born_turn": t, "carried": False,
+                "answer_weights": {a: _r(w) for a, w in r["weights"].items()},
+                "weight_detail": r["weight_detail"],
+                "expected": {a: dict(weight=_r(b["weight"]), assumed_answer=HYPOTHETICAL_ANSWER[a], kept=b["kept"],
+                                     **_conf_record(b["after"], gold),
+                                     t_after_confidence=_r(b["t_after_confidence"]),
+                                     delta_of_confidence=_r(b["delta_of_confidence"]), answer_changed=b["changed"])
+                             for a, b in r["branches"].items()},
+                "t_after_confidence": _r(r["t_after_confidence"]),          # 가중 평균
+                "delta_of_confidence": _r(r["delta_of_confidence"]),        # 가중 평균 = 질문을 고르는 값
+                "p_answer_change": _r(r["p_answer_change"]),                # 예상 정답이 바뀌는 응답 종류의 가중치 합
+                "prev_answer": before["pred"],
+                "selected": r is best,
+                **({"realized": dict(_conf_record(after, gold), adopted=adopted,
+                                     t_after_confidence=_r(real_after), delta_of_confidence=_r(real_delta),
+                                     answer_changed=real_changed)} if r is best else {}),
+            } for r in rows],
+            "asked": asked,
+            "selected": None,
+        }
+
+        # ---- 로그
+        log(f"  [{t}] 새 질문 {len(rows)}개 (use_answer={task.use_answer})  |  "
+            f"t_before: 예상 정답 {before['pred']!r}, confidence {t_before_confidence:.3f}")
+        for r in rows:
+            parts = " ".join(f"{a}:w={w:.2f}" + (f",Δ={r['branches'][a]['delta_of_confidence']:+.3f}" if a in r["branches"] else "")
+                             for a, w in r["weights"].items())
+            log(f"      {'*' if r is best else ' '} E[Δ]={r['delta_of_confidence']:+.3f} "
+                f"E[after]={r['t_after_confidence']:.3f}  ({parts})  {r['question']}")
+        log(f"      → 질문: {question}")
+        log(f"        응답 [{label}]: {answer}")
+
+        # ---- 5. 채택
+        if adopted:
+            info.append((question, answer))
+            change = f" 답 변경 {before['pred']!r}→{after['pred']!r}" if real_changed else ""
+            log(f"        채택: 실제 Δ={real_delta:+.3f} (기댓값 {best['delta_of_confidence']:+.3f}) "
+                f"after={real_after:.3f} pred={after['pred']!r} ({_fmt_conf(after)}){change}")
+            before = after
+            turn["selected"] = {"question": question, "answer": answer, "label": label, "born_turn": t,
+                                "delta_of_confidence": _r(real_delta),
+                                "expected_delta_of_confidence": _r(best["delta_of_confidence"]),
+                                "answer_changed": real_changed}
+            trace.append(dict(turn=t, **_conf_record(before, gold)))
+        else:
+            no_recorded.append(question)
+            if label == "other":
+                task.notes.append(f"Yes/No 로 시작하지 않은 응답 → 채택하지 않음: {question}")
+            log(f"        채택하지 않음 ({label}) → no_recorded 누적 {len(no_recorded)}개")
+        turn["answered_q_after"] = []
+        turn["no_recorded_after"] = list(no_recorded)
+        turns.append(turn)
+
+    asked_all = [tr["asked"] for tr in turns]
+    extra = {
+        "sampling_k": task.sampling_k if task.use_answer == "sampling" else None,
+        "n_asked_not_adopted": sum(not a["adopted"] for a in asked_all),
+        # 실제로 나온 응답 종류에 줬던 가중치의 평균 (응답 종류 예측이 얼마나 맞았는지. guess 는 항상 1/응답 종류 수)
+        "mean_weight_on_real_label": _r(sum(a["weight_on_real_label"] for a in asked_all) / len(asked_all))
+        if asked_all else None,
+        "sum_expected_delta_selected": _r(sum(tr["selected"]["expected_delta_of_confidence"]
+                                              for tr in turns if tr["selected"])),
+    }
+    return _finish_case(task, case, log, info=info, answered_q=[], no_recorded=no_recorded, turns=turns,
+                        all_qa=all_qa, trace=trace, before=before, stop=stop, doctor_answer=doctor_answer,
+                        answer_turn=answer_turn, extra=extra)

@@ -3,7 +3,7 @@
 UoT 질문은 "Does the patient have one of: a | b?" 형태로 만들고, 환자는 정답 진단이 그 목록에 있으면 Yes,
 없으면 No 로 답한다. 진단 질문은 남은 후보 중 아직 묻지 않은 첫 번째를 묻는다.
 
-Value_of_answer (``run_voa_medqa.py --mock``) 용 태그(voa_*)도 여기에 있다. 의사는 같은 형태의 질문과
+Value_of_answer (``run_voa_medqa.py --mock``) 용 태그(voa_*)도 여기에 있다 (--use_answer q_prob / sampling 포함). 의사는 같은 형태의 질문과
 "... (not in record)?" 질문을 섞어 만들고, 환자는 뒤의 질문에 '기록에 없음'으로 답한다.
 정답 확신도는 지금까지의 질문/응답과 모순되지 않는 선택지에 확률을 몰아 준 분포로 흉내 낸다
 (close: 선택지 글자 토큰의 확률, open: 모순되지 않는 첫 선택지 이름을 답으로 내고 단어별 토큰 확률을 준다).
@@ -21,6 +21,8 @@ from typing import Dict, List, Optional
 
 from llm_client import LogprobsUnsupported
 from medqa_prompts import NO_INFO_REPLY
+
+NO_INFO_TOKENS = re.findall(r"\s*\w+|[^\w\s]", NO_INFO_REPLY)        # "No", ",", " that", " is", ... (토큰 흉내)
 
 NOT_IN_RECORD = "(not in record)"
 
@@ -86,6 +88,30 @@ class MockLLM:
             return NO_INFO_REPLY
         return "Yes, I think so." if self.case["answer"] in _listed(messages[-1]["content"]) else "No."
 
+    def _voa_sample_patient(self, messages, meta) -> str:
+        """use_answer=sampling 의 표본 환자: 기록(system)과 질문에서 정해지는 가짜 응답 (yes / no / 기록에 없음)."""
+        question = messages[-1]["content"]
+        if NOT_IN_RECORD in question:
+            return NO_INFO_REPLY
+        pick = zlib.crc32((messages[0]["content"] + "|" + question).encode("utf-8")) % 4
+        return ("Yes, I think so.", "No.", NO_INFO_REPLY, "Yes, I think so.")[pick]
+
+    def _voa_q_prob(self, messages, meta):
+        """use_answer=q_prob: 대화만 본 환자의 응답과 토큰 확률. 기록에 없는 것을 묻는 질문은 NO_INFO_REPLY,
+        그 밖에는 질문이 나열한 선택지 중 지금까지의 응답과 모순되지 않는 것의 비율로 Yes 확률을 정한다."""
+        question = messages[-1]["content"]
+        if NOT_IN_RECORD in question:
+            toks = NO_INFO_TOKENS
+            positions = [{"token": toks[0], "prob": 0.9, "top": {toks[0]: 0.9, "Yes": 0.1}}]
+            positions += [{"token": t, "prob": 0.98, "top": {t: 0.98, " x": 0.02}} for t in toks[1:]]
+            return NO_INFO_REPLY, positions
+        keep, listed = self._voa_consistent(meta.get("qa", [])), _listed(question)
+        p_yes = min(0.8, max(0.1, sum(o in listed for o in keep) / max(len(keep), 1)))
+        if p_yes >= 0.5:
+            return "Yes, I think so.", [{"token": "Yes", "prob": p_yes, "top": {"Yes": p_yes, "No": 1 - p_yes}}]
+        return "No.", [{"token": "No", "prob": 1 - p_yes, "top": {"No": 1 - p_yes, "Yes": p_yes}},
+                       {"token": ".", "prob": 0.7, "top": {".": 0.7, ",": 0.3}}]
+
     def _target_check(self, messages, meta) -> str:
         gold = self.case["answer"]
         asked = messages[-1]["content"].split("The doctor asks:", 1)[1].split("\n", 1)[0]
@@ -130,6 +156,8 @@ class MockLLM:
             raise LogprobsUnsupported("mock: logprobs 미지원")
         self.n_calls += 1
         self.case_calls += 1
+        if tag == "voa_q_prob":
+            return self._voa_q_prob(messages, meta or {})
         qa = (meta or {}).get("qa", [])
         probs = self._voa_probs(qa)
         if tag == "voa_confidence_open":                       # 선택지 없이 답 이름을 생성: 단어마다 토큰 하나

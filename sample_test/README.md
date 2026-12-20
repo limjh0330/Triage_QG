@@ -225,6 +225,7 @@ python run_voa_medqa.py --model llama-3.1-8b     # 로컬 모델 (아래 "로컬
 | max_turn | 10 | `--max_turn` |
 | n_sub_q (한 턴에 비교할 질문 수 K) | 3 | `--n_sub_q` (= `--n_question`) |
 | answer_type | mean_tf | `--answer_type mean_tf\|tf` |
+| use_answer (후보 질문의 delta 를 계산할 때 쓰는 응답) | patient | `--use_answer patient\|guess\|q_prob\|sampling`, `--sampling_data`, `--sampling_k`, `--sampling_max_df` |
 | doctor_llm | gpt-6-luna, temperature 0.5 | `--model`, `--doctor_temperature` |
 | patient_llm | gpt-6-luna, temperature 0.0 | `--patient_model`, `--patient_temperature` |
 | sub_answer_llm | gpt-6-luna, temperature 0.0 | `--sub_answer_model`, `--sub_answer_temperature` |
@@ -258,6 +259,24 @@ python run_voa_medqa.py --model llama-3.1-8b     # 로컬 모델 (아래 "로컬
 
 한 턴에 새 질문이 모두 `not_recorded` 이고 이월된 질문도 없으면 채택 없이 그 턴을 쓴다 (`--include_not_record` 이면 not_recorded 질문 중에서 채택한다). `--min_turn N` 을 주면 질문을 N개 채택하기 전에는 doctor_llm 의 조기 답변을 허용하지 않는다.
 `--answer_type tf` 에서는 환자가 기록에 없는 내용에도 `No.` 로 답해 구분할 수 없으므로 모든 질문이 후보가 된다. "기록에 정보가 있는 질문만 이월"과 `--include_not_record` 는 `mean_tf` 에서만 의미가 있다.
+
+### use_answer: 환자에게 묻기 전에 질문을 고르는 방식 (`voa_method.converse_voa_expected`)
+
+`--use_answer patient`(기본)는 위 흐름 그대로 후보마다 환자의 실제 응답을 먼저 받는다. 나머지 셋은 환자에게 묻기 전에 delta 의 기댓값으로 질문을 고른다.
+
+응답 종류 a ∈ {yes, no, not_recorded} (`tf` 는 yes, no) 마다 가정 응답(`Yes.` / `No.` / `No, that is not in my record.`)을 정보에 더했을 때의 `delta_a` 를 구하고, 질문의 `delta_of_confidence = Σ_a w_a · delta_a` 로 둔다. delta 는 `--confidence_metric` 그대로다.
+
+| use_answer | 가중치 w_a | 질문 하나에 드는 호출 |
+|---|---|---|
+| `guess` | 1 / (응답 종류 수). 세 경우의 단순 평균 | sub_answer 2번 |
+| `q_prob` | patient_llm 프롬프트의 기록 자리에 환자 기록 대신 지금까지의 대화(초기 정보 + 채택된 질문/응답)를 넣고 이 질문을 했을 때, 응답이 Yes / No / `No, that is not in my record.` 로 시작할 확률 (합 1 로 정규화) | patient 1번 + sub_answer 2번 |
+| `sampling` | `--sampling_data`(기본 `medqa_train`)에서 지금까지의 대화와 같은 단어가 가장 많이 겹치는 환자 `--sampling_k`(10)명이 자기 context 를 기록으로 이 질문에 답했을 때의 응답 종류별 비율 | patient k번 + sub_answer 최대 2번 |
+
+- not_recorded 응답은 `--include_not_record` 가 아니면 정보에 들어가지 않으므로 그 경우의 delta 는 0 이다 (sub_answer 를 부르지 않는다). 그래서 기록에 없을 것 같은 질문일수록 delta 기댓값이 작아진다. `--include_not_record` 이면 그 응답도 정보에 더해 계산한다.
+- delta 가 가장 큰 질문 **하나만** 환자에게 실제로 묻는다 (턴당 환자 질문 1개). 실제 응답이 yes / no 이면 정보에 더하고, not_recorded 이면 (`--include_not_record` 가 아닐 때) 채택하지 않고 `no_recorded` 에 넣는다. 묻기 전에 고르므로 `answered_q` 이월은 없고 매 턴 `n_sub_q` 개를 새로 만든다.
+- `q_prob` 의 확률: 로컬 모델은 세 문자열이 응답의 시작으로 나올 확률을 teacher forcing 으로 정확히 구한다 (P(no) = P("No") − P(not_recorded)). API 모델은 응답을 한 번 생성해 top_logprobs 에서 읽는데, 'No' 뒤가 기록 내용인지 "not in my record" 인지는 생성된 경로에서만 보이므로 근사다 (생성이 Yes 로 시작하면 No 쪽은 반씩으로 둔다. `weight_detail.source` 에 `continuation` / `path` / `assumed` 로 남는다). logprobs 를 주지 않는 patient_llm 에서는 쓸 수 없다.
+- `sampling` 의 similarity = 대화에 나온 단어 중 그 환자의 context 에도 나오는 단어 수 (기능어와, 풀의 20% 넘는 환자에게 나오는 증례 상투어 `year`, `old`, `physician` … 는 뺀다. `--sampling_max_df 1.0` 이면 상투어를 빼지 않는다). 표본 환자는 턴마다 그때까지의 대화로 다시 고른다.
+- 기록: `candidates[]` 에 `answer_weights`, `weight_detail`, `expected`(응답 종류별 가정 응답의 확신도·delta), `p_answer_change` 가, 물어본 질문에는 `realized`(실제 응답으로 계산한 값)가 붙고, 턴마다 `asked`(실제 응답, 채택 여부, `expected_delta_of_confidence`, 실제 `delta_of_confidence`, `weight_on_real_label`)가 있다. `summary.json` 에는 `mean_expected_delta_of_confidence_selected`, `mean_weight_on_real_label`(실제로 나온 응답 종류에 줬던 가중치의 평균), `asked_not_adopted_rate` 가 더해진다.
 
 ### 정답 확신도 (`voa_method.answer_confidence`)
 
@@ -313,7 +332,9 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 `--confidence_mode` 를 주지 않으면 sub_answer_llm 이 로컬 모델이고 close 이면 `logit`(C-IP 방식, 아래 절), 그 밖에는 `logprob` 을 쓴다. 실제로 쓴 방식은 `summary.json` 의 `confidence_mode_used` 에 남는다. `verbalized` 는 close 에서는 선택지별 확률을, open 에서는 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다. 모델이 `logprobs` 를 거부하면 자동으로 바꾸지 않고 케이스가 오류로 기록되므로, 그런 모델에는 `--confidence_mode verbalized` 를 직접 준다.
 모델이 `temperature` 를 거부해 빼고 호출한 경우에는 `summary.json` 의 `dropped_params` 에 역할별로 남는다.
 
-### 결과 파일 (`results/voa_<question_type>_<metric>_<answer_type>_<model>_<시각>/`)
+### 결과 파일 (`results/voa_<data>_<question_type>_<answer_type>_<metric>_<mode>_<n_sub_q>_<use_answer>_<model>_<시각>/`)
+
+`<use_answer>` 자리는 `patient` / `guess` / `q_prob` / `sampling<k>` 이다.
 
 - `run.log` : 턴별 새 질문과 응답 라벨, 후보별 `Δ`·`after`·예상 정답·확률, 채택된 질문(`*`), 이월·no_recorded 개수
 - `dialogues.jsonl` : 케이스별 기록

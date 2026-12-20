@@ -302,6 +302,7 @@ EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 
 | `switch_margin` (close 기본) | 예상 정답이 같으면 `max` 와 같음. 달라지면 `c_after(â) + [c_before(a*) - c_after(a*)]` (`a*` = t-1 예상 정답, `â` = t 예상 정답). **`entropy` 모드는 따로 계산** (아래) | 쓸 수 없음 |
 | `max` (open 기본) | `c_after(â) - c_before(a*)` (각 시점 예상 정답의 confidence) | 답 토큰 평균 확률(또는 verbalized 확률)의 차이 |
 | `mean` | `mean_k c_after(k) - mean_k c_before(k)`. **`entropy` 모드 전용** (= `[H(before) - H(after)] / 선택지 수`, 엔트로피 감소) | 쓸 수 없음 |
+| 논문별 지표 9개 (`bayes_surprise`, `js_surprise`, `prob_gain`, `impact`, `bs_shift`, `belief_change`, `recon_js`, `margin_js`, `state_js`) | 선택지 확률 `p_{t-1} → p_t` 의 변화량 (아래 "논문별 지표") | 쓸 수 없음 |
 
 `mean` 을 `logit` / `logprob` / `verbalized` 와 쓰면 실행 전에 오류가 난다: 이 모드들의 `c(k)` 는 합이 1 인 확률이라 평균이 항상 `1/선택지 수` 이고 delta 가 0 이다.
 `entropy` 모드의 `c(k) = p·log p` 는 `p = 1/e ≈ 0.37` 에서 가장 작고 `p → 0` 이나 `p → 1` 이면 0 으로 커진다. 그래서 `max` / `switch_margin` 에서는 확률이 0.25 → 0.37 로 오르면 confidence 가 내려가고, `a*` 의 확률이 0.45 → 0.08 로 떨어지면 "감소량" 이 음수가 된다. `mean` 은 엔트로피 그대로라 이 문제가 없다.
@@ -322,6 +323,54 @@ EIG / EIS 참고 코드의 `get_log_probs` 처럼 sub_answer_llm 의 `logprobs` 
 
 `max` 는 두 시점의 예상 정답이 달라도 각자의 confidence 를 비교한다. `entropy` 모드에서는 후보마다 `option_conf`(선택지별 `p·log p`)도 기록한다.
 어떤 지표로 고르든 후보마다 계산할 수 있는 지표의 값을 모두 `deltas` 에 기록하고, close 에서는 EIS 코드와 같은 값(`target_token` = t 예상 정답, `prob_before`, `prob_after`, `log_prob_gain`, `probability_ratio`)을 `target_gain` 에 기록한다. target 이 한쪽 `top_logprobs` 에 없으면 0 으로 계산하지 않고 `error` 로 남긴다.
+
+#### 논문별 지표: 선택지 확률의 변화량 (close 전용)
+
+`switch_margin` / `max` / `mean` 은 선택지별 confidence `c(k)` 의 요약값(예상 정답의 값, 평균)을 두 시점에서 비교한다. 아래 아홉 지표는 선택지 확률 `P = p_{t-1}`, `Q = p_t` 의 변화를 직접 잰다. 어느 `--confidence_mode` 에서나 같은 확률 `p` 로 계산하므로(`entropy` 모드에서도 `p·log p` 가 아니라 `p`) mode 는 `p` 를 읽는 방식만 정하고, `logit` 과 로컬 모델의 `entropy` 는 같은 질문을 고른다. `t_before_confidence` / `t_after_confidence` 에는 각 시점 예상 정답의 확률이 기록된다. `a*` = t-1 예상 정답, `â` = t 예상 정답, 로그는 자연로그다.
+
+| `--confidence_metric` | delta | 출처 |
+|---|---|---|
+| `bayes_surprise` | `KL(Q ‖ P) = Σ_k q_k·log(q_k / p_k)` | Itti & Baldi (NIPS 2005) 의 Bayesian surprise |
+| `js_surprise` | `JS(P, Q) = Σ_k js_k` (0 ~ log 2) | SPIKE-RL (ICLR 2026) 이 쓴 유계 surprise |
+| `prob_gain` | `max_k q_k - max_k p_k` | Nelson (2005) 의 probability gain |
+| `impact` | 선택지별 확률 변화의 절댓값 합 `Σ_k abs(q_k - p_k)` (0 ~ 2) | Nelson (2005) 의 impact |
+| `bs_shift` | `â ≠ a*` 이면 `KL(Q ‖ P)`, 같으면 0 | AutoDiscovery (NeurIPS 2025) 의 Bayesian surprise under belief shift |
+| `belief_change` | `abs(q(a*) - p(a*))` | AutoDiscovery 개정판 부록, Agarwal 외 (2026) 의 평균 믿음 변화 |
+| `recon_js` | `R = [-d(a*)]₊ + Σ_{k≠a*} [d_k]₊`, `d_k = sgn(q_k - p_k)·js_k` | 이 프로젝트의 제안. 선택지별 부호 벡터는 Surprise Calibration (EMNLP 2025) 의 class 별 surprise 에서 온 생각 |
+| `margin_js` | `κ·R` | 이 프로젝트의 제안. `bs_shift` 의 0/1 조건을 연속화 |
+| `state_js` | `w·[H(P) - H(Q)]₊ / log n + (1 - w)·κ·R / log 2` (`JS < js_floor` 이면 0) | 이 프로젝트의 제안 |
+
+- `js_k = ½·[p_k·log(2p_k / (p_k + q_k)) + q_k·log(2q_k / (p_k + q_k))]`. 각 항이 0 이상이고 합이 JS 다. 여기에 확률이 오른 선택지는 +, 내린 선택지는 − 를 붙인 것이 `d_k` 이고, `R` 은 JS 중 `a*` 의 하락과 다른 선택지의 상승이 만든 부분이다 (나머지 `JS - R` 은 `a*` 의 상승과 다른 선택지의 하락).
+- `κ = min(1, max(0, r))`. `m = p(a*) - max_{k≠a*} p_k`, `m′ = q(a*) - max_{k≠a*} q_k` (`a*` 의 여유) 로 `m′ < m` 이면 `r = (m - m′) / m`, 아니면 `r = -(m′ - m) / (1 - m)`. `r ≥ 1` 은 `a*` 가 더는 단독 1위가 아니라는 뜻이라, 예상 정답이 바뀐 후보는 항상 `κ = 1` 이다.
+- `w = sigmoid((h - state_tau) / state_scale)`, `h = H(P) / log n` (n = 선택지 수). t-1 분포가 불확실하면(h 가 큼) 엔트로피 감소를, 확신 상태이면(h 가 작음) `margin_js` 를 본다. `--state_tau`(기본 0.5), `--state_scale`(0.1), `--js_floor`(0)로 바꾸고, 쓴 값은 `summary.json` 의 `metric_params` 에 남는다. `state_tau` 는 모델마다 확신도 분포가 달라 dev 실행의 `h` 분포를 보고 정하는 편이 안전하다.
+- 논문의 식을 4지선다로 옮긴 부분: `bs_shift` 는 이진 믿음이 0.5 경계를 넘는 조건을 "예상 정답이 바뀐다" 로, `belief_change` 는 믿음을 "`a*` 가 맞다" 의 확률 `p(a*)` 로 두었다. `prob_gain` 은 `logit` / `logprob` / `verbalized` 의 `max` 와 같은 값이다 (`entropy` 모드의 `max` 는 `p·log p` 를 비교하므로 다르다).
+- `bayes_surprise` 와 `bs_shift` 의 KL 은 `p`, `q` 를 `1e-5` 이상으로 올려 다시 정규화한 뒤 계산한다. API 모델의 `logprob` 에서 `top_logprobs` 에 없던 선택지(`p = 0`)에 확률이 생기면 KL 이 이 하한에 좌우된다 (예: (0.97, 0.03, 0, 0) → (0.50, 0.05, 0.45, 0) 의 KL = 4.52). 그런 모델에는 0 확률에서도 정의되는 `js_surprise` 가 낫다.
+- `bs_shift`, `recon_js`, `margin_js` 는 현재 답을 굳히는 후보에 모두 0 을 준다. 한 턴의 후보가 전부 0 이면 다른 지표와 같이 먼저 나온 후보(이월된 질문이 먼저)가 채택된다.
+- `--use_answer guess / q_prob / sampling` 에서는 다른 지표와 같이 가정 응답별 delta 의 가중 평균을 쓴다.
+
+**`--confidence_mode entropy --confidence_metric mean` 과의 차이.** `mean` 의 delta 는 `[H(P) - H(Q)] / n` 이다. 엔트로피는 확률값들의 모양만 보므로 어느 선택지가 그 확률을 갖는지가 바뀌어도 값이 같다. `P = (A 0.60, B 0.30, C 0.07, D 0.03)` 에서 여섯 가지 갱신에 대한 값은 다음과 같다 (`state_js` 는 기본 설정, 이 `P` 에서 `h = 0.69`, `w = 0.87`).
+
+| 갱신 `Q` | `mean` | `switch_margin` (entropy) | `bayes_surprise` | `js_surprise` | `prob_gain` | `impact` | `bs_shift` | `belief_change` | `recon_js` | `margin_js` | `state_js` |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| E1 강화 (0.90, 0.06, 0.03, 0.01) | +0.136 | +0.136 | 0.232 | 0.065 | +0.300 | 0.600 | 0 | 0.300 | 0 | 0 | 0.342 |
+| E2 A↔B 교환 (0.30, 0.60, 0.07, 0.03) | 0 | −0.185 | 0.208 | 0.051 | 0 | 0.600 | 0.208 | 0.300 | 0.051 | 0.051 | 0.009 |
+| E3 근접 (0.46, 0.44, 0.07, 0.03) | −0.013 | −0.013 | 0.046 | 0.011 | −0.140 | 0.280 | 0 | 0.140 | 0.011 | 0.011 | 0.002 |
+| E4 B↔C 교환 (0.60, 0.07, 0.30, 0.03) | 0 | 0 | 0.335 | 0.077 | 0 | 0.460 | 0 | 0 | 0.038 | 0 | 0 |
+| E5 강한 뒤집힘 (0.06, 0.90, 0.03, 0.01) | +0.136 | +0.163 | 0.814 | 0.213 | +0.300 | 1.200 | 0.814 | 0.540 | 0.207 | 0.207 | 0.380 |
+| E6 C↔D 교환 (0.60, 0.30, 0.03, 0.07) | 0 | 0 | 0.034 | 0.008 | 0 | 0.080 | 0 | 0 | 0.004 | 0 | 0 |
+
+- `mean` 은 E1(현재 답 강화)과 E5(답 뒤집힘)에 같은 값을, 확률만 서로 바뀐 E2 / E4 / E6 에 0 을, 답이 거의 뒤집힐 뻔한 E3 에 음수를 준다.
+- `bayes_surprise` = `n·mean + Σ_k (p_k - q_k)·log p_k`. 둘째 항은 t-1 에 확률이 높던 선택지에서 낮던 선택지로 확률이 옮겨 갈 때 양수다. 항상 0 이상이라 E3 도 양수가 되고 E2 와 E5 를 잡지만, 답과 무관한 E4 에 E2 보다 큰 값을 준다.
+- `js_surprise` 는 `H((P+Q)/2) - ½H(P) - ½H(Q)` 로, 두 분포를 중간 분포와 비교한다. KL 과 같은 것을 보되 값이 `log 2` 이하이고 0 확률에서도 정의된다. E4 > E2 인 점은 KL 과 같다.
+- `prob_gain` 은 최대 확률만 본다. `mean` 처럼 E1 = E5, E2 = 0 이고, 1위 밖의 선택지끼리 확률이 옮겨 가는 변화를 `mean` 과 달리 무시한다.
+- `impact` 는 선택지별 변화를 더하므로 E2 를 잡지만 방향을 보지 않아 E1 = E2 다.
+- `bs_shift` 는 답이 바뀐 E2, E5 에만 KL 을 주고 나머지는 0 이다. `mean` 이 가장 높게 치는 E1 이 0 이 된다.
+- `belief_change` 는 `a*` 의 확률이 변한 크기만 본다. 오르든 내리든 같아 E1 = E2 이고, `a*` 가 그대로인 E4 / E6 은 0 이다.
+- `recon_js` 는 `a*` 가 내려가고 다른 선택지가 올라간 부분만 세어 E1 이 0 이 된다. 다만 `a*` 와 무관한 E4 의 C 상승도 센다.
+- `margin_js` 는 여기에 `a*` 의 여유가 깎인 비율을 곱해 E4 / E6 을 0 으로 만들고, 뒤집히지 않은 E3 을 뒤집힘 직전(`κ = 0.93`)으로 반영한다. `mean` 이 0 이하로 치는 E2, E3 을 양수로 치고 E1 은 0 이므로 우선순위가 `mean` 과 반대다.
+- `state_js` 는 t-1 분포가 불확실할 때는 `mean` 과 같은 순서(음수는 0 으로 자른 정규화 엔트로피 감소)를 따르고, 확신 상태에서는 `margin_js` 를 따른다. 예: `P = (0.90, 0.06, 0.03, 0.01)` (`w = 0.12`) 에서 `mean` 은 A 0.97 로의 강화(+0.064)를 A 0.60 · B 0.35 로의 도전(−0.111)보다 위에 두지만 `state_js` 는 0.022 대 0.065 로 도전을 위에 둔다.
+
+`switch_margin` 을 `entropy` 모드로 쓰면 답이 바뀐 후보가 항상 보상되지는 않는다 (E2 −0.185, E5 +0.163). 달라질 때의 delta 가 `[c_t(â) - c_{t-1}(â)] - 엔트로피_t / n` 이라, 바뀐 답 `â` 의 `p·log p` 증가가 t 시점의 평균 불확실성보다 커야 양수가 된다. E2 는 0.055 − 0.240, E5 는 0.266 − 0.104 다.
 
 gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 

@@ -7,8 +7,10 @@
 #   ./run_shell.sh -d "medqa_dig mediq_test" -m qwen2.5-7b -n 50   # 여러 데이터셋을 차례로
 #   ./run_shell.sh -d /path/to/my_data.jsonl -m qwen2.5-7b         # 짧은 이름 대신 파일 경로도 가능
 #   ./run_shell.sh -m "qwen2.5-7b llama-3.1-8b" -p gpt-6-luna      # 의사 모델만 바꾸고 환자는 gpt-6-luna 로 고정
-#   ./run_shell.sh --voa_args "--answer_type mean_tf tf --max_turn 5"   # 실험별 인자를 통째로 바꿈
+#   ./run_shell.sh --voa_args "--answer_type tf --max_turn 5"   # 실험별 인자를 통째로 바꿈 (VOA_ARGS 기본값 대신)
 #   ./run_shell.sh -e voa -- --min_turn 2             # '--' 뒤의 인자는 모든 실행기에 그대로 넘김
+#   ./run_shell.sh -e voa -u "patient guess q_prob" -c "switch_margin js_surprise"   # voa 를 3 × 2 = 6 조합으로
+#   ./run_shell.sh -e "all_info voa" -c "js_surprise state_js"     # voa 만 metric 별로 두 번, all_info 는 한 번
 #   ./run_shell.sh -e uot -m phi-3-small -j 8         # uot 케이스 8개를 동시에 진행 (로컬 모델은 배치 디코딩)
 #   ./run_shell.sh -e cip -d medqa_test -m llama-3.1-8b   # C-IP baseline (est=medqa_train, cal=medqa_dev. 로컬 모델만)
 #   ./run_shell.sh --mock -n 2                        # API·GPU 없이 세 실행기의 코드 경로만 점검
@@ -27,6 +29,12 @@
 #   phi-3-small 에는 --trust_remote_code 를 자동으로 붙이고, 필요한 패키지(einops, tiktoken)가 없으면
 #   모델을 올리기 전에 그 모델의 실행을 건너뛴다 (설치: bash setup_phi3.sh 또는 pip install -r phi-3-small-requirements.txt.
 #   transformers 버전이 달라 requirements.txt 와 다른 가상환경이 필요하다).
+#
+# voa 조합 (-u / --use_answer, -c / --confidence_metric): run_voa_medqa.py 의 같은 이름 인자에 넣을 값들. 공백으로 여러 개를
+#   주면 데이터 × 모델마다 voa 를 (use_answer 수 × confidence_metric 수) 번 돈다. 비우면 그 인자를 넘기지 않아 --voa_args 나
+#   실행기 기본값(use_answer=patient, close 의 confidence_metric=switch_margin)을 쓴다. 다른 실험(all_info / uot / cip)은 한 번만 돈다.
+#   값은 실행 전에 run_voa_medqa.py 의 선택지로 확인한다. 실행기가 거부하는 조합(예: mean 과 logit 모드)은 그 실행만 실패로
+#   남기고 다음 조합으로 넘어간다. 요약 표의 setting 열에 조합이 남는다. '--' 뒤에 같은 인자를 주면 그 값이 조합보다 우선한다.
 #
 # uot 병렬 (-j / --uot_parallel): run_uot_medqa.py 의 --n_parallel. 로컬 모델은 동시에 진행하는 케이스들의 생성 요청을
 #   묶어 배치로 디코딩해 훨씬 빠르다. 배치 연산은 bs=1 과 수치가 조금 달라 -j 1 과 출력이 같지는 않다. 1 이면 기존과 같은 순차 실행.
@@ -63,6 +71,9 @@ VOA_ARGS="${VOA_ARGS:---question_type close --n_sub_q 3 --max_turn 10 --answer_t
 UOT_ARGS="${UOT_ARGS:---flow original --candidate_mode options --answer_type mean_tf}"
 CIP_ARGS="${CIP_ARGS:---answer_type mean_tf --max_turn 10 --alpha 0.2}"
 UOT_PARALLEL="${UOT_PARALLEL:-1}"                      # uot 에서 동시에 진행할 케이스 수 (--n_parallel)
+# voa 에서 조합으로 돌릴 값 (공백으로 여러 개). 비우면 넘기지 않음 → VOA_ARGS / run_voa_medqa.py 기본값
+VOA_USE_ANSWERS="${VOA_USE_ANSWERS:-}"                 # --use_answer: patient guess q_prob sampling
+VOA_METRICS="${VOA_METRICS:-}"                         # --confidence_metric: python -c "import voa_method; print(voa_method.METRICS)"
 
 # ============================================================ 명령행 옵션
 EXTRA=()
@@ -83,11 +94,13 @@ while [ $# -gt 0 ]; do
         --uot_args)         UOT_ARGS="$2"; shift 2 ;;
         --cip_args)         CIP_ARGS="$2"; shift 2 ;;
         -j|--uot_parallel)  UOT_PARALLEL="$2"; shift 2 ;;
+        -u|--use_answer|--use_answers)               VOA_USE_ANSWERS="$2"; shift 2 ;;
+        -c|--confidence_metric|--confidence_metrics) VOA_METRICS="$2"; shift 2 ;;
         --mock)             MOCK=1; shift ;;
         --dry_run)          DRY_RUN=1; shift ;;
         --stop_on_error)    STOP_ON_ERROR=1; shift ;;
         --list_data)        "$PYTHON" medqa_data.py; return 0 ;;
-        -h|--help)          sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'; return 0 ;;
+        -h|--help)          awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; return 0 ;;
         --)                 shift; EXTRA=("$@"); break ;;
         *) echo "알 수 없는 옵션: $1  (도움말: $0 -h)" >&2; return 2 ;;
     esac
@@ -104,6 +117,14 @@ for data in $DATASETS; do
         2>/dev/null || { echo "데이터셋을 찾지 못함: $data  (목록: $0 --list_data)" >&2; return 2; }
 done
 
+# voa 조합 값을 run_voa_medqa.py 의 argparse 선택지로 확인 (모델을 올리기 전에 오타를 잡는다)
+for ua in $VOA_USE_ANSWERS; do
+    check_voa_arg --use_answer "$ua" || return 2
+done
+for cm in $VOA_METRICS; do
+    check_voa_arg --confidence_metric "$cm" || return 2
+done
+
 mkdir -p "$OUT_DIR"
 TS="$(date +%Y%m%d_%H%M%S)"
 MASTER_LOG="$OUT_DIR/run_shell_${TS}.log"
@@ -113,8 +134,9 @@ TMP_OUT="$(mktemp)"
 trap 'rm -f "$TMP_OUT"' EXIT
 
 log "[run_shell] $(date '+%F %T') | data: $DATASETS | models: $MODELS | exps: $EXPS" \
-    "| limit: ${LIMIT:-all} | ids: ${IDS:-all} | patient: ${PATIENT_MODEL:-(=doctor)}"
-[ "$DRY_RUN" = 1 ] || printf "data\texp\tmodel\tstatus\tmetrics\trun_dir\n" > "$SUMMARY_TSV"
+    "| limit: ${LIMIT:-all} | ids: ${IDS:-all} | patient: ${PATIENT_MODEL:-(=doctor)}" \
+    "| voa use_answer: ${VOA_USE_ANSWERS:-(default)} | voa confidence_metric: ${VOA_METRICS:-(default)}"
+[ "$DRY_RUN" = 1 ] || printf "data\texp\tsetting\tmodel\tstatus\tmetrics\trun_dir\n" > "$SUMMARY_TSV"
 
 N_OK=0; N_FAIL=0; N_SKIP=0
 for data in $DATASETS; do
@@ -127,7 +149,21 @@ for data in $DATASETS; do
         done
     fi
     for e in $EXPS; do
-        script="$(script_of "$e")"
+      script="$(script_of "$e")"
+      # voa: use_answer × confidence_metric 조합마다 한 번씩 ('-' = 그 인자를 넘기지 않음). 다른 실험은 한 번
+      pairs=("-|-")
+      if [ "$script" = run_voa_medqa.py ]; then
+          pairs=()
+          for ua in ${VOA_USE_ANSWERS:--}; do
+              for cm in ${VOA_METRICS:--}; do pairs+=("$ua|$cm"); done
+          done
+      fi
+      for pair in "${pairs[@]}"; do
+        ua="${pair%%|*}"; cm="${pair#*|}"
+        vargs=(); setting=""
+        [ "$ua" != - ] && { vargs+=(--use_answer "$ua"); setting="use_answer=$ua"; }
+        [ "$cm" != - ] && { vargs+=(--confidence_metric "$cm"); setting="$setting metric=$cm"; }
+        setting="${setting# }"
         cmd=("$PYTHON" "$script" --data "$data" --out_dir "$OUT_DIR")
         if [ "$MOCK" = 1 ]; then
             cmd+=(--mock)
@@ -144,22 +180,23 @@ for data in $DATASETS; do
         [ -n "$IDS" ] && cmd+=(--ids $IDS)
         # shellcheck disable=SC2207
         eargs=($(exp_args_of "$e")); [ ${#eargs[@]} -gt 0 ] && cmd+=("${eargs[@]}")
+        [ ${#vargs[@]} -gt 0 ] && cmd+=("${vargs[@]}")          # VOA_ARGS 뒤에 붙여 조합 값이 우선
         [ ${#EXTRA[@]} -gt 0 ] && cmd+=("${EXTRA[@]}")
 
         log ""
-        log "################ [$e] data=$data model=$model"
+        log "################ [$e] data=$data model=$model${setting:+ | $setting}"
         log "\$ $(printf '%q ' "${cmd[@]}")"
         if [ "$script" = run_cip_medqa.py ] && [ "$MOCK" != 1 ] && ! is_local_model "$model"; then
             log "[run_shell] 건너뜀: cip 의 predictor 는 로컬 모델이어야 함 (전체 logit 필요): $model"
             N_SKIP=$((N_SKIP + 1))
-            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "$model" \
+            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" \
                 "skip(api-model)" "-" "-" >> "$SUMMARY_TSV"
             continue
         fi
         if [ -n "$missing" ]; then
             log "[run_shell] 건너뜀: $model 에 필요한 패키지가 없음:$missing  →  pip install$missing"
             N_SKIP=$((N_SKIP + 1))
-            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "$model" \
+            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" \
                 "skip(no:${missing# })" "-" "-" >> "$SUMMARY_TSV"
             continue
         fi
@@ -177,12 +214,14 @@ for data in $DATASETS; do
         else
             status="fail(rc=$rc)"; N_FAIL=$((N_FAIL + 1))
         fi
-        log "[run_shell] [$e] data=$data model=$model → $status ($(( $(date +%s) - start ))s) $metrics"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "$model" "$status" "$metrics" "${run_dir:--}" >> "$SUMMARY_TSV"
+        log "[run_shell] [$e] data=$data model=$model${setting:+ | $setting} → $status ($(( $(date +%s) - start ))s) $metrics"
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" "$status" "$metrics" "${run_dir:--}" \
+            >> "$SUMMARY_TSV"
         if [ "$status" != ok ] && [ "$STOP_ON_ERROR" = 1 ]; then
             log "[run_shell] --stop_on_error: 중단"
-            break 3
+            break 4
         fi
+      done
     done
   done
 done
@@ -216,6 +255,15 @@ exp_args_of() {
         run_uot_medqa.py) echo "$UOT_ARGS --n_parallel $UOT_PARALLEL" ;;
         run_cip_medqa.py) echo "$CIP_ARGS" ;;
     esac
+}
+
+# run_voa_medqa.py 의 argparse 로 인자 값 하나를 확인 (틀리면 argparse 가 쓸 수 있는 값을 알려 준다)
+check_voa_arg() {
+    local err
+    err="$("$PYTHON" -c 'import sys, run_voa_medqa; sys.argv[0] = "run_voa_medqa.py"; run_voa_medqa.parse_args()' \
+        "$@" 2>&1 >/dev/null)" && return 0
+    echo "${err##*$'\n'}" >&2                             # argparse 의 usage 는 길어서 마지막 error 줄만
+    return 1
 }
 
 # 로컬(transformers) 모델인지: 별칭, org/name, 모델 폴더 (hf_client.is_local_model)

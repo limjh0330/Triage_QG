@@ -15,7 +15,9 @@
        delta_of_confidence = t_after_confidence - t_before_confidence
      (기본 지표 switch_margin: 예상 정답이 t-1 과 같으면 위 값 그대로, 달라지면 새 답의 확신도에
       t-1 예상 정답의 확신도가 줄어든 양을 더한 값.
-      entropy 모드: 같으면 H_t - H_{t-1}, 달라지면 H_t - [c_{t-1}(y_t) - c_t(y_t)].  H = 선택지별 p·log p 의 평균)
+      entropy 모드: 같으면 H_t - H_{t-1}, 달라지면 H_t - [c_{t-1}(y_t) - c_t(y_t)].  H = 선택지별 p·log p 의 평균.
+      선택지 확률의 변화를 직접 재는 논문별 지표 bayes_surprise, js_surprise, prob_gain, impact, bs_shift,
+      belief_change, recon_js, margin_js, state_js 는 confidence_delta 의 설명 참고)
      delta_of_confidence 가 최대인 질문을 채택해 정보에 더한다
   5. 채택되지 않은 후보는 answered_q 로 남아 다음 턴에 (늘어난 정보 기준으로) 다시 비교된다.
      answered_q 에는 환자 기록에 정보가 있어 답을 받은 질문만 들어간다 (not_recorded 질문은 채택되지 않으면 버린다)
@@ -70,7 +72,18 @@ PARSE_RETRIES = 2                     # 의사 응답에서 질문을 못 읽었
 # 하나도 돌려주지 않았다 (2026-11-18 실행). 모델은 글자를 내고 멈추므로 한도를 늘려도 비용은 같다. 글자가 나오는 첫 위치를 쓴다.
 LOGPROB_MAX_TOKENS = 16
 OPEN_MAX_TOKENS = 32                  # open: 자유 서술 답의 최대 길이
-METRICS = ("switch_margin", "max", "mean")                 # --confidence_metric: 확신도 변화량을 계산하는 방식
+BASE_METRICS = ("switch_margin", "max", "mean")
+# 논문별 지표: 선택지 확률 p(k) 의 t-1 → t 변화를 직접 잰다 (식과 출처는 confidence_delta 참고). close 전용이고,
+# 어느 confidence_mode 에서나 같은 p 로 계산한다 (mode 는 p 를 읽는 방식만 정한다)
+PROB_METRICS = ("bayes_surprise", "js_surprise", "prob_gain", "impact", "bs_shift", "belief_change",
+                "recon_js", "margin_js", "state_js")
+METRICS = BASE_METRICS + PROB_METRICS                       # --confidence_metric: 확신도 변화량을 계산하는 방식
+# 논문별 지표의 설정값. state_tau / state_scale / js_floor 는 실행 인자(--state_tau 등)로 바꾼다
+METRIC_PARAMS = {"state_tau": 0.5,      # state_js: t-1 분포의 정규화 엔트로피 h 가 이보다 크면 '불확실', 작으면 '확신' 상태
+                 "state_scale": 0.1,    # state_js: 상태 가중 w = sigmoid((h - state_tau) / state_scale)
+                 "js_floor": 0.0,       # state_js: JS 가 이보다 작은 변화는 reader 잡음으로 보고 delta 0
+                 "prob_floor": 1e-5}    # KL: 확률을 이 값 이상으로 올린 뒤 다시 정규화 (확률 0 에서 발산하지 않게)
+MARGIN_EPS = 1e-9                       # margin_js / state_js: 여유(1위와 2위의 확률 차)가 0 일 때의 분모 하한
 MODES = ("logit", "logprob", "verbalized", "entropy")       # --confidence_mode: 선택지별 confidence 를 정하는 방식
 OPTION_MODES = ("logit", "entropy")                         # 선택지 글자의 확률이 있어야 하는 방식 (close 전용)
 ANSWERED = ("yes", "no")              # 환자 기록에 정보가 있어 답한 응답의 라벨. 이 응답을 받은 질문만 answered_q 로 이월된다
@@ -105,7 +118,12 @@ class VoATask:
         self.sampling_k = int(getattr(args, "sampling_k", None) or 10)      # sampling: 응답 비율을 셀 환자 수
         self.sampler: Optional["PatientSampler"] = None   # sampling: 실행기가 sampling_data 를 읽어 넣는다
         self._answer_cache: Dict[tuple, object] = {}      # sampling: (표본 환자, 질문) 응답, 턴의 표본 환자 목록
-        self.confidence_metric = args.confidence_metric  # switch_margin | max | mean
+        self.confidence_metric = args.confidence_metric  # METRICS 중 하나
+        # 논문별 지표의 설정값 (METRIC_PARAMS 의 키. 실행 인자에 없으면 기본값)
+        self.metric_params = {k: float(v if getattr(args, k, None) is None else getattr(args, k))
+                              for k, v in METRIC_PARAMS.items()}
+        if self.metric_params["state_scale"] <= 0:
+            raise ValueError("state_scale 은 0 보다 커야 합니다")
         # 선택지별 confidence 를 정하는 방식: logit | logprob | verbalized | entropy (run_voa_medqa.py 는 이 넷만 받는다).
         # auto 는 test_all_info.py 용으로만 남겨 둔다: 로컬 모델 + close 이면 logit, 그 외에는 logprob 을 쓰고
         # 모델이 거부하면 verbalized 로 넘어간다
@@ -178,6 +196,9 @@ def unsupported_setting(question_type: str, metric: str, mode: str) -> Optional[
     if question_type == "open" and metric == "mean":
         return ("question_type=open 에서는 confidence_metric=mean 을 쓸 수 없습니다: "
                 "선택지가 없어 선택지별 confidence 의 평균을 낼 수 없습니다.")
+    if question_type == "open" and metric in PROB_METRICS:
+        return (f"question_type=open 에서는 confidence_metric={metric} 을 쓸 수 없습니다: "
+                "선택지별 확률의 변화를 재는 지표라 선택지가 필요합니다.")
     if question_type == "open" and mode in OPTION_MODES:
         return (f"question_type=open 에서는 confidence_mode={mode} 를 쓸 수 없습니다: "
                 "선택지 글자의 확률을 읽으므로 선택지가 필요합니다 (open 은 logprob 이나 verbalized 를 쓰세요).")
@@ -541,7 +562,101 @@ def answer_confidence(task: VoATask, info) -> dict:
     return conf
 
 
-def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, float, float]:
+# ---------------------------------------------------------------------- 논문별 지표: 선택지 확률의 변화량 (close)
+def _floored(probs: Dict[str, float], floor: float) -> Dict[str, float]:
+    """확률을 floor 이상으로 올린 뒤 다시 정규화한다 (KL 이 확률 0 에서 발산하지 않게)."""
+    raised = {k: max(v, floor) for k, v in probs.items()}
+    total = sum(raised.values())
+    return {k: v / total for k, v in raised.items()}
+
+
+def kl_divergence(post: Dict[str, float], prior: Dict[str, float], floor: float = METRIC_PARAMS["prob_floor"]) -> float:
+    """KL(post ‖ prior) = Σ_k post(k)·log[post(k) / prior(k)]  (자연로그. 두 분포에 floor 를 적용한 뒤 계산)."""
+    q, p = _floored(post, floor), _floored(prior, floor)
+    return max(sum(q[k] * math.log(q[k] / p[k]) for k in q), 0.0)
+
+
+def js_terms(prior: Dict[str, float], post: Dict[str, float]) -> Dict[str, float]:
+    """Jensen-Shannon divergence 의 선택지별 항. 각 항은 0 이상이고 합이 JS(prior, post) ≤ log 2 다 (확률 0 에서도 정의됨).
+
+    js_k = ½·[p_k·log(2p_k / (p_k + q_k)) + q_k·log(2q_k / (p_k + q_k))]"""
+    out = {}
+    for k, p in prior.items():
+        q = post[k]
+        term = 0.0
+        if p > 0:
+            term += 0.5 * p * math.log(2 * p / (p + q))
+        if q > 0:
+            term += 0.5 * q * math.log(2 * q / (p + q))
+        out[k] = max(term, 0.0)                                    # 부동소수 오차로 생기는 -1e-17 같은 값을 막는다
+    return out
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
+
+
+def prob_change(before: dict, after: dict, params: Optional[dict] = None) -> dict:
+    """선택지 확률 P (t-1) → Q (t) 의 변화를 논문별 지표가 쓰는 값으로 정리한다 (close 전용. 식은 confidence_delta 참고).
+
+    entropy 모드에서도 c = p·log p 가 아니라 확률 p ("probs") 로 계산한다."""
+    if before.get("probs") is None or after.get("probs") is None:
+        raise ValueError("논문별 지표는 선택지별 확률이 있을 때(close)만 계산할 수 있습니다")
+    par = dict(METRIC_PARAMS, **(params or {}))
+    P, Q = before["probs"], after["probs"]
+    prev, new = before["pred"], after["pred"]                      # a* (t-1 예상 정답), â (t 예상 정답)
+    log_n = math.log(len(P)) if len(P) > 1 else 1.0
+    kl = kl_divergence(Q, P, par["prob_floor"])
+    terms = js_terms(P, Q)
+    js = sum(terms.values())
+    signed = {k: (terms[k] if Q[k] > P[k] else -terms[k]) for k in P}       # d_k = sgn(q_k - p_k)·js_k
+    recon = max(-signed[prev], 0.0) + sum(max(signed[k], 0.0) for k in P if k != prev)   # R: a* 의 하락 + 다른 선택지의 상승
+    m0 = P[prev] - max((v for k, v in P.items() if k != prev), default=0.0)  # a* 의 여유 (t-1)
+    m1 = Q[prev] - max((v for k, v in Q.items() if k != prev), default=0.0)  # a* 의 여유 (t). 0 이하이면 단독 1위가 아님
+    used = (m0 - m1) / max(m0, MARGIN_EPS) if m1 < m0 else -(m1 - m0) / max(1.0 - m0, MARGIN_EPS)
+    gate = min(1.0, max(0.0, used))                                # κ: 여유가 깎인 비율 (답이 바뀌면 1, 여유가 늘면 0)
+    h = compute_entropy(P) / log_n                                 # 정규화 엔트로피 (0 = 한 선택지에 몰림, 1 = 균등)
+    w = _sigmoid((h - par["state_tau"]) / par["state_scale"])
+    drop = max(compute_entropy(P) - compute_entropy(Q), 0.0) / log_n
+    state = 0.0 if js < par["js_floor"] else w * drop + (1.0 - w) * gate * recon / math.log(2)
+    return {"prev": prev, "new": new, "changed": new != prev, "p_prev": P[prev], "p_new": Q[new],
+            "kl": kl, "js": js, "js_terms": terms, "signed_js": signed, "recon": recon, "consol": js - recon,
+            "impact": sum(abs(Q[k] - P[k]) for k in P), "belief_change": abs(Q[prev] - P[prev]),
+            "margin_before": m0, "margin_after": m1, "margin_used": used, "gate": gate,
+            "h_before": h, "state_weight": w, "entropy_drop": drop, "state": state}
+
+
+def prob_metric_delta(before: dict, after: dict, metric: str, params: Optional[dict] = None) -> Tuple[float, float, float]:
+    """논문별 지표의 (t-1 예상 정답의 확률, t 예상 정답의 확률, delta)."""
+    c = prob_change(before, after, params)
+    if metric == "bayes_surprise":
+        delta = c["kl"]
+    elif metric == "js_surprise":
+        delta = c["js"]
+    elif metric == "prob_gain":
+        delta = c["p_new"] - c["p_prev"]
+    elif metric == "impact":
+        delta = c["impact"]
+    elif metric == "bs_shift":
+        delta = c["kl"] if c["changed"] else 0.0
+    elif metric == "belief_change":
+        delta = c["belief_change"]
+    elif metric == "recon_js":
+        delta = c["recon"]
+    elif metric == "margin_js":
+        delta = c["gate"] * c["recon"]
+    elif metric == "state_js":
+        delta = c["state"]
+    else:
+        raise ValueError(f"unknown confidence_metric: {metric}")
+    return c["p_prev"], c["p_new"], delta
+
+
+def confidence_delta(before: dict, after: dict, metric: str,
+                     params: Optional[dict] = None) -> Tuple[float, float, float]:
     """(t_before_confidence, t_after_confidence, delta_of_confidence).  c(k) = 선택지별 confidence (option_conf)
 
     switch_margin : 예상 정답이 같은지 달라졌는지에 따라 나눠 계산한다  (close 전용, 기본값)
@@ -560,7 +675,33 @@ def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, flo
                     (close: 선택지 글자 확률 (entropy 모드는 p·log p), open: 답 토큰 평균 확률 / verbalized 확률)
     mean          : 선택지별 confidence 의 평균  mean_k c_after(k) - mean_k c_before(k)   (close + entropy 모드 전용)
                     entropy 모드에서 평균 = -H / 선택지 수 이므로 delta = [H(before) - H(after)] / 선택지 수 (엔트로피 감소)
+
+    논문별 지표 (PROB_METRICS, close 전용): 선택지 확률 P = p_{t-1}, Q = p_t 의 변화를 직접 잰다. 어느 confidence_mode
+    에서나 같은 확률로 계산하고 (entropy 모드의 c = p·log p 가 아니라 p), t_before / t_after 자리에는 각 시점 예상 정답의
+    확률 p(a*), q(â) 를 돌려준다. 로그는 자연로그, params 는 METRIC_PARAMS 의 키.
+      bayes_surprise : KL(Q ‖ P) = Σ_k q_k·log(q_k / p_k)       Itti & Baldi (NIPS 2005) 의 Bayesian surprise
+                       (p, q 를 prob_floor 이상으로 올려 다시 정규화한 뒤 계산. top_logprobs 에 없던 선택지의 p = 0 대비)
+      js_surprise    : JS(P, Q) = Σ_k js_k  (0 ~ log 2)          SPIKE-RL (ICLR 2026) 이 쓴 유계 surprise
+      prob_gain      : max_k q_k - max_k p_k                    Nelson (2005) 의 probability gain
+                       (logit / logprob / verbalized 의 max 와 같은 값)
+      impact         : Σ_k |q_k - p_k|  (0 ~ 2)                 Nelson (2005) 의 impact
+      bs_shift       : â ≠ a* 이면 KL(Q ‖ P), 같으면 0          AutoDiscovery (NeurIPS 2025) 의 Bayesian surprise under
+                       belief shift. 이진 믿음이 0.5 경계를 넘는 조건을 예상 정답이 바뀌는 조건으로 옮겼다
+      belief_change  : |q(a*) - p(a*)|                          AutoDiscovery 개정판 부록 / Agarwal 외 (2026) 의 평균 믿음
+                       변화. 믿음 = 't-1 예상 정답 a* 가 맞다' 의 확률
+      recon_js       : R = [-d(a*)]₊ + Σ_{k≠a*} [d_k]₊,  d_k = sgn(q_k - p_k)·js_k
+                       JS 중 a* 의 하락과 다른 선택지의 상승이 만든 부분 (나머지 C = JS - R 은 a* 의 상승과 다른 선택지의 하락).
+                       선택지별 부호 벡터 d 는 Surprise Calibration (EMNLP 2025) 의 class 별 surprise 에서 온 생각이다
+      margin_js      : κ·R,  κ = min(1, max(0, r))
+                       r = (m - m′) / m  (m′ < m),  -(m′ - m) / (1 - m)  (m′ ≥ m)
+                       m = p(a*) - max_{k≠a*} p_k,  m′ = q(a*) - max_{k≠a*} q_k   (a* 의 여유)
+                       r ≥ 1 ⇔ a* 가 더는 단독 1위가 아님. bs_shift 의 0/1 조건을 여유가 깎인 비율로 연속화한 것
+      state_js       : w·[H(P) - H(Q)]₊ / log n + (1 - w)·κ·R / log 2      (JS < js_floor 이면 0)
+                       w = sigmoid((h - state_tau) / state_scale),  h = H(P) / log n,  n = 선택지 수
+                       t-1 분포가 불확실하면(h 큼) 엔트로피 감소를, 확신 상태이면(h 작음) a* 에 도전하는 변화를 본다
     계산할 수 없는 조합이면 ValueError."""
+    if metric in PROB_METRICS:
+        return prob_metric_delta(before, after, metric, params)
     if metric == "switch_margin":
         if before["option_conf"] is None or after["option_conf"] is None:
             raise ValueError("switch_margin 은 선택지별 confidence 가 있을 때(close)만 계산할 수 있습니다")
@@ -590,12 +731,12 @@ def confidence_delta(before: dict, after: dict, metric: str) -> Tuple[float, flo
     return b, a, a - b
 
 
-def all_deltas(before: dict, after: dict) -> Dict[str, Optional[float]]:
+def all_deltas(before: dict, after: dict, params: Optional[dict] = None) -> Dict[str, Optional[float]]:
     """모든 지표(METRICS)의 delta. 계산할 수 없는 지표는 None."""
     out: Dict[str, Optional[float]] = {}
     for m in METRICS:
         try:
-            out[m] = _r(confidence_delta(before, after, m)[2])
+            out[m] = _r(confidence_delta(before, after, m, params)[2])
         except ValueError:
             out[m] = None
     return out
@@ -769,14 +910,14 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
         rows = []
         for c in candidates:
             after = answer_confidence(task, info + [(c["question"], c["answer"])])
-            b, a, d = confidence_delta(before, after, metric)
+            b, a, d = confidence_delta(before, after, metric, task.metric_params)
             prev_after, prev_drop = prev_answer_shift(before, after)
             rows.append({"cand": c, "after": after, "t_after_confidence": a, "delta_of_confidence": d,
                          "changed": answer_changed(before, after),
                          "prev_after": prev_after, "prev_drop": prev_drop,
-                         "deltas": all_deltas(before, after)})
+                         "deltas": all_deltas(before, after, task.metric_params)})
         best = max(rows, key=lambda r: r["delta_of_confidence"]) if rows else None   # 동률이면 먼저 나온 후보
-        t_before_confidence = confidence_delta(before, before, metric)[0]
+        t_before_confidence = confidence_delta(before, before, metric, task.metric_params)[0]
 
         turn = {
             "turn": t, "n_answered_q_carried": len(carried), "n_new_requested": n_new,
@@ -1088,7 +1229,7 @@ def expected_candidate(task: VoATask, info, before: dict, question: str) -> dict
             continue
         kept = label != "not_recorded" or task.include_not_record       # 이 응답을 받으면 정보에 넣는가
         after = answer_confidence(task, info + [(question, HYPOTHETICAL_ANSWER[label])]) if kept else before
-        _, a, d = confidence_delta(before, after, task.confidence_metric)
+        _, a, d = confidence_delta(before, after, task.confidence_metric, task.metric_params)
         changed = answer_changed(before, after)
         branches[label] = {"weight": w, "kept": kept, "after": after, "t_after_confidence": a,
                            "delta_of_confidence": d, "changed": changed}
@@ -1136,7 +1277,7 @@ def converse_voa_expected(task: VoATask, case: dict, log) -> dict:
         # ---- 3. 질문마다 묻기 전의 평가 (응답 종류별 가중치 × 가정 응답의 delta)
         rows = [expected_candidate(task, info, before, q) for q in gen["questions"]]
         best = max(rows, key=lambda r: r["delta_of_confidence"])            # 동률이면 먼저 나온 질문
-        t_before_confidence = confidence_delta(before, before, metric)[0]
+        t_before_confidence = confidence_delta(before, before, metric, task.metric_params)[0]
 
         # ---- 4. 고른 질문 하나만 환자에게 실제로 묻는다
         question = best["question"]
@@ -1145,7 +1286,7 @@ def converse_voa_expected(task: VoATask, case: dict, log) -> dict:
         all_qa.append(qa)
         adopted = label in ANSWERED or (label == "not_recorded" and task.include_not_record)
         after = answer_confidence(task, info + [(question, answer)]) if adopted else before
-        _, real_after, real_delta = confidence_delta(before, after, metric)
+        _, real_after, real_delta = confidence_delta(before, after, metric, task.metric_params)
         real_changed = answer_changed(before, after)
         asked = {"question": question, "answer": answer, "label": label, "adopted": adopted,
                  "expected_delta_of_confidence": _r(best["delta_of_confidence"]),

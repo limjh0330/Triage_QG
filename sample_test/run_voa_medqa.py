@@ -9,6 +9,7 @@
     python run_voa_medqa.py --use_answer guess   # 환자에게 묻기 전에 Yes / No / Not_record 를 가정한 delta 의 평균으로 질문을 고름
     python run_voa_medqa.py --use_answer q_prob  # 가정 응답의 delta 를 patient_llm 이 대화만 보고 낸 응답 확률로 가중
     python run_voa_medqa.py --use_answer sampling --sampling_k 10   # 대화와 비슷한 sampling_data 환자 10명의 응답 비율로 가중
+    python run_voa_medqa.py --confidence_metric js_surprise         # 논문별 지표: 선택지 확률의 변화량으로 질문을 고름 (아래 목록)
 
 데이터·환자·모델 호출은 run_uot_medqa.py 와 같고, 다음 질문을 고르는 방식만 다르다 (voa_method.py).
 
@@ -27,6 +28,18 @@
   5. 채택되지 않은 yes/no 질문(answered_q)은 다음 턴에 다시 비교한다. not_recorded 질문은 이월하지 않는다
   6. doctor_llm 이 충분하다고 하거나 max_turn 에 닿으면 멈추고, 마지막 정보에서 sub_answer_llm 이 낸 예상 정답을
      최종 답으로 확정한다
+
+--confidence_metric 의 논문별 지표 (4 단계의 delta 를 선택지 확률 P_{t-1} → P_t 의 변화량으로 계산한다. close 전용.
+어느 --confidence_mode 에서나 같은 확률 p 로 계산하고 mode 는 p 를 읽는 방식만 정한다. 식은 voa_method.confidence_delta)
+  bayes_surprise  KL(P_t ‖ P_{t-1})                              Itti & Baldi (NIPS 2005) 의 Bayesian surprise
+  js_surprise     Jensen-Shannon divergence                      SPIKE-RL (ICLR 2026) 이 쓴 유계 surprise
+  prob_gain       max P_t - max P_{t-1}                          Nelson (2005) 의 probability gain
+  impact          선택지별 확률 변화의 절댓값 합                 Nelson (2005) 의 impact
+  bs_shift        예상 정답이 바뀐 후보만 KL, 그대로면 0         AutoDiscovery (NeurIPS 2025) 의 BS under belief shift
+  belief_change   t-1 예상 정답의 확률 변화의 절댓값             AutoDiscovery 개정판 부록, Agarwal 외 (2026)
+  recon_js        JS 중 t-1 예상 정답의 하락과 다른 선택지의 상승이 만든 부분 (선택지별 부호 분해)
+  margin_js       recon_js × t-1 예상 정답의 여유(1위와 2위의 확률 차)가 깎인 비율
+  state_js        t-1 분포가 불확실하면 엔트로피 감소, 확신 상태이면 margin_js (--state_tau, --state_scale, --js_floor)
 
 --use_answer (3~5 단계에서 후보 질문의 delta 를 어떤 응답으로 계산하는가. 결과 폴더 이름에도 들어간다)
   patient  (기본) 위 흐름 그대로: 후보마다 환자의 실제 응답을 먼저 받아 그 응답으로 delta 를 계산한다
@@ -60,6 +73,7 @@ from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, load_cases, resolve_da
 
 
 def parse_args():
+    from voa_method import METRICS, unsupported_setting
     ap = argparse.ArgumentParser(description="Value_of_answer on MedQA convo samples")
     g = ap.add_argument_group("data / output")
     g.add_argument("--data", default=DEFAULT_DATA,
@@ -123,7 +137,7 @@ def parse_args():
     g.add_argument("--sampling_limit", type=int, default=None, help="--use_answer sampling: sampling_data 의 앞에서 N건만 (점검용)")
 
     g = ap.add_argument_group("정답 확신도 (sub_answer_llm)")
-    g.add_argument("--confidence_metric", choices=["switch_margin", "max", "mean"], default=None,
+    g.add_argument("--confidence_metric", choices=list(METRICS), default=None,
                    help="확신도 변화량(delta)을 계산하는 방식. delta 가 가장 큰 질문을 채택한다. "
                         "기본: close 는 switch_margin, open 은 max. "
                         "switch_margin: 예상 정답이 t-1 과 같으면 max 와 같고, 달라지면 "
@@ -132,7 +146,20 @@ def parse_args():
                         "H_t - [c_{t-1}(y_t) - c_t(y_t)] (y_t = t 예상 정답) (close 전용) / "
                         "max: 각 시점 예상 정답의 확신도 (close: 선택지 글자 확률, open: 답 토큰 평균 확률) / "
                         "mean: 선택지별 confidence 평균의 t-1 → t 변화 (close + --confidence_mode entropy 전용. "
-                        "다른 모드는 확률 합이 1 이라 평균이 항상 1/선택지 수)")
+                        "다른 모드는 확률 합이 1 이라 평균이 항상 1/선택지 수) "
+                        "| 아래는 선택지 확률 P_{t-1} → P_t 의 변화를 직접 재는 논문별 지표다 (close 전용. 어느 "
+                        "--confidence_mode 에서나 같은 확률 p 로 계산하고 mode 는 p 를 읽는 방식만 정한다. a* = t-1 예상 정답) / "
+                        "bayes_surprise: KL(P_t ‖ P_{t-1}). Itti & Baldi (NIPS 2005) 의 Bayesian surprise / "
+                        "js_surprise: Jensen-Shannon divergence (확률 0 에서도 정의되고 log 2 이하). SPIKE-RL (ICLR 2026) / "
+                        "prob_gain: max P_t - max P_{t-1}. Nelson (2005) 의 probability gain / "
+                        "impact: 선택지별 확률 변화의 절댓값 합. Nelson (2005) 의 impact / "
+                        "bs_shift: 예상 정답이 바뀐 후보만 KL, 그대로면 0. AutoDiscovery (NeurIPS 2025) 의 "
+                        "Bayesian surprise under belief shift / "
+                        "belief_change: a* 의 확률 변화의 절댓값. AutoDiscovery 개정판 부록과 Agarwal 외 (2026) 의 평균 믿음 변화 / "
+                        "recon_js: JS 중 a* 의 하락과 다른 선택지의 상승이 만든 부분 (선택지별 부호 분해) / "
+                        "margin_js: recon_js × a* 의 여유(1위와 2위의 확률 차)가 깎인 비율 (0 ~ 1, 답이 바뀌면 1) / "
+                        "state_js: w × 엔트로피 감소 + (1 - w) × margin_js. w 는 t-1 분포가 불확실할수록 1 에 가깝다 "
+                        "(--state_tau, --state_scale, --js_floor)")
     g.add_argument("--confidence_mode", choices=["logit", "logprob", "verbalized", "entropy"], default=None,
                    help="선택지별 confidence 를 정하는 방식. "
                         "logit: C-IP 방식. assistant 턴을 {\"answer\": \" 로 시작시키고 선택지 글자 토큰의 logit 만 softmax "
@@ -143,6 +170,14 @@ def parse_args():
                         "API 모델이면 logprob 과 같은 답 글자 토큰의 top_logprobs 확률 / "
                         "기본: sub_answer_llm 이 로컬 모델이고 close 이면 logit, 그 외에는 logprob "
                         "(logprobs 를 거부하는 모델은 verbalized 를 직접 지정)")
+    g.add_argument("--state_tau", type=float, default=0.5,
+                   help="state_js: t-1 분포의 정규화 엔트로피 h = H / log(선택지 수) 가 이 값보다 크면 불확실한 상태로 보고 "
+                        "엔트로피 감소에, 작으면 확신 상태로 보고 margin_js 에 가중치를 준다")
+    g.add_argument("--state_scale", type=float, default=0.1,
+                   help="state_js: 상태 가중 w = sigmoid((h - state_tau) / state_scale) 의 폭. 작을수록 두 상태의 경계가 날카롭다")
+    g.add_argument("--js_floor", type=float, default=0.0,
+                   help="state_js: JS(P_{t-1}, P_t) 가 이 값보다 작은 후보는 delta 를 0 으로 둔다 "
+                        "(같은 입력을 다시 읽어도 생기는 정도의 변화를 빼는 용도)")
     g.add_argument("--top_logprobs", type=int, default=5,
                    help="위치마다 읽을 상위 토큰 수. gpt-6-luna 는 5 까지 (모델 상한을 넘으면 상한으로 줄여 다시 요청)")
 
@@ -159,10 +194,11 @@ def parse_args():
     args = ap.parse_args()
     if args.sampling_k < 1:
         ap.error("--sampling_k 는 1 이상이어야 합니다")
+    if args.state_scale <= 0:
+        ap.error("--state_scale 은 0 보다 커야 합니다")
     if args.confidence_metric is None:
         args.confidence_metric = "switch_margin" if args.question_type == "close" else "max"
     if args.confidence_mode is not None:                      # 기본값은 모델을 알아야 정해지므로 main 에서 고른다
-        from voa_method import unsupported_setting
         problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
         if problem:
             ap.error(problem)
@@ -304,6 +340,8 @@ def main():
         f"n_sub_q={args.n_sub_q} max_turn={args.max_turn} min_turn={args.min_turn} "
         f"answer_type={args.answer_type} use_answer={use_tag} confidence={args.confidence_metric}/{task.confidence_mode}"
         + (f"(p: {task.entropy_source})" if task.confidence_mode == "entropy" else "")
+        + (f" state_tau={args.state_tau} state_scale={args.state_scale} js_floor={args.js_floor}"
+           if args.confidence_metric == "state_js" else "")
         + (" include_not_record=True" if args.include_not_record else ""))
     uses_logit = task.confidence_mode == "logit" or (task.confidence_mode == "entropy" and task.entropy_source == "logit")
     if uses_logit and cases:                                  # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
@@ -345,6 +383,8 @@ def main():
                "sampling_k": args.sampling_k if args.use_answer == "sampling" else None,
                "confidence_metric": args.confidence_metric,
                "confidence_mode_used": task.confidence_mode,
+               # 논문별 지표(선택지 확률의 변화량)의 설정값. 그 밖의 지표는 None
+               "metric_params": task.metric_params if args.confidence_metric in voa_method.PROB_METRICS else None,
                # entropy 모드에서 선택지 확률 p 를 읽은 방식 (로컬: logit, API: logprob). 다른 모드는 None
                "entropy_prob_source": task.entropy_source if task.confidence_mode == "entropy" else None,
                # 실제로 쓴 top_logprobs (모델 상한에 걸리면 줄어듦), 토큰 logprobs 를 받으려고 늘린 출력 토큰 한도 (0 = 늘리지 않음)

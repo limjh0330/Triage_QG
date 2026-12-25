@@ -1101,6 +1101,20 @@ def q_prob_weights(task: VoATask, info, question: str) -> Tuple[Dict[str, float]
     msgs = patient_messages(task, question, dialogue_record(task, info) or [P.NOTHING_YET])
     llm = task.patient_llm
     meta = {"qa": list(info), "question": question}
+    if hasattr(llm, "class_token_probs"):
+        choices = "A: Yes, the record supports the statement.\nB: No, the record contradicts the statement."
+        if task.answer_type != "tf":
+            choices += "\nC: Not recorded, the record does not contain the information."
+        else:
+            choices += " B also includes information not in the record."
+        msgs = [{"role": "system", "content": "Classify the answer using only the following record:\n" +
+                 "\n".join(dialogue_record(task, info) or [P.NOTHING_YET])},
+                {"role": "user", "content": f"Question: {question}\n{choices}\nChoose exactly one label."}]
+        letters = list("AB" if task.answer_type == "tf" else "ABC")
+        result = llm.class_token_probs(msgs, P.CIP_ANSWER_PREFILL, letters)
+        mapping = {"yes": "A", "no": "B", "not_recorded": "C"}
+        return {label: result["probs"][mapping[label]] for label in labels}, {
+            "source": "class_token", "answer_mass": _r(result["mass"])}
     if hasattr(llm, "score_continuations"):
         rows = llm.score_continuations(msgs, ["Yes", "No", MP.NO_INFO_REPLY], tag="voa_q_prob", meta=meta)
         p_yes, p_no, p_nr = (math.exp(r["logprob"]) for r in rows)

@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import llm_client                                              # noqa: E402
-from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, load_cases, resolve_data_path   # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, folder_tag, load_cases, resolve_data_path   # noqa: E402
 
 
 def parse_args():
@@ -63,6 +63,9 @@ def parse_args():
     g.add_argument("--trust_remote_code", action="store_true", help="로컬 모델: Phi-3-small 에 필요")
     g.add_argument("--attn_implementation", default=None, help="로컬 모델: 예) flash_attention_2, eager")
     g.add_argument("--seed", type=int, default=0, help="로컬 모델의 표본 추출 seed")
+    g.add_argument("--test_turn_idx", type=int, default=0,
+                   help="같은 설정을 여러 번 반복할 때 몇 번째 반복인지 (1부터. run_shell.sh 의 TEST_TURN 반복이 넘긴다). "
+                        "결과 폴더 이름에 _t<번호> 가 붙고 seed 는 --seed + (번호 - 1) 이 된다. 0 이면 반복 표시 없음")
     g.add_argument("--n_parallel", type=int, default=1,
                    help="동시에 진행할 케이스 수 (스레드). 로컬 모델은 케이스들의 생성 요청을 묶어 배치로 디코딩해 "
                         "처리량이 늘어난다 (Phi-3-small: 스텝 시간이 bs=1 70ms, bs=4 73ms). 배치 연산은 bs=1 과 "
@@ -223,9 +226,14 @@ def main():
     import hf_client
     is_local = lambda m: args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(m))
     model_tag = hf_client.short_name(model) if is_local(model) else model      # 폴더 이름에 '/' 가 들어가지 않게
-    exp = args.exp_name or (f"uot_{data_tag(args.data)}_{args.flow}_{args.candidate_mode}_{args.answer_type}_"
-                            f"{'inclNR_' if args.include_not_record else ''}{'mock' if args.mock else model_tag}")
-    run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
+    args.seed += max(args.test_turn_idx - 1, 0)               # 반복마다 다른 seed
+    # 결과 폴더: <모델>/uot/uot_<데이터>_<flow>_<Ω>_<answer_type>_[inclNR_]<모델>[_t<반복>]_<시각>
+    tag = "mock" if args.mock else model_tag
+    exp = args.exp_name or (f"{folder_tag(tag)}/uot/"
+                            f"uot_{data_tag(args.data)}_{args.flow}_{args.candidate_mode}_{args.answer_type}_"
+                            f"{'inclNR_' if args.include_not_record else ''}{tag}")
+    turn_tag = f"_t{args.test_turn_idx}" if args.test_turn_idx else ""
+    run_dir = Path(args.out_dir) / f"{exp}{turn_tag}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
     debug_fh = open(run_dir / "uot_debug.log", "w", encoding="utf-8")

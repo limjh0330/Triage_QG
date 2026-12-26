@@ -10,8 +10,27 @@
     python run_voa_medqa.py --use_answer q_prob  # 가정 응답의 delta 를 patient_llm 이 대화만 보고 낸 응답 확률로 가중
     python run_voa_medqa.py --use_answer sampling --sampling_k 10   # 대화와 비슷한 sampling_data 환자 10명의 응답 비율로 가중
     python run_voa_medqa.py --confidence_metric js_surprise         # 논문별 지표: 선택지 확률의 변화량으로 질문을 고름 (아래 목록)
+    python run_voa_medqa.py --data medqa_test --n_parallel 16       # 케이스 16개를 동시에 진행 (아래 "병렬 실행")
+    python run_voa_medqa.py --n_parallel 1 --n_inner 1              # 예전과 같은 순차 실행
 
 데이터·환자·모델 호출은 run_uot_medqa.py 와 같고, 다음 질문을 고르는 방식만 다르다 (voa_method.py).
+
+병렬 실행 (run_cases_async)
+  --n_parallel N  케이스 N개를 동시에 진행한다 (asyncio). 케이스마다 VoATask 와 호출기 한 벌을 따로 쓰고, 결과와 로그는
+                  케이스 순서대로 기록한다. 기본: API 모델·mock 은 8, 로컬 모델이 하나라도 있으면 4
+  --n_inner K     한 케이스 안에서 서로 독립인 LLM 호출 K개를 동시에 보낸다 (새 질문들의 환자 응답, 후보들의 확신도,
+                  가정 응답, sampling 의 표본 환자 응답). 기본: API 모델·mock 은 4 (sampling 은 8), 로컬 모델은 1
+  API 모델  : 동시에 나가는 요청은 최대 N × K 개. rate limit 에 걸리면 서버가 알려 준 시간만큼 모든 요청이 함께 쉰다
+  로컬 모델 : 동시에 진행하는 케이스들의 생성 요청(의사 질문, 환자 응답)을 최대 N개씩 묶어 배치로 디코딩한다
+              (hf_client 의 배치 생성. 배치 연산은 bs=1 과 수치가 조금 달라 순차 실행과 출력이 같지는 않다).
+              선택지 확률(logit)은 묶지 않고 한 번에 하나씩 계산하므로 순차 실행과 같은 값이다
+  mock      : 순차 실행과 같은 결과가 나온다 (호출 순서에 의존하지 않는다)
+
+결과 폴더 (--out_dir 아래. 모델별 → use_answer 별)
+  <모델>/<use_answer>/voa_<confidence_metric>_<confidence_mode>_<answer_type>_<데이터>_<question_type>_<n_sub_q>[_inclNR][_t<반복>]_<시각>/
+  <모델> 은 의사 모델 (mock 은 mock), <use_answer> 는 patient / guess / q_prob / sampling<k>.
+  --test_turn_idx 를 주면 (run_shell.sh 가 같은 설정을 TEST_TURN 번 반복할 때 1, 2, 3 ... 을 넘긴다) 폴더 이름에 _t<반복> 이
+  붙고 로컬 모델의 seed 가 --seed + (반복 - 1) 이 된다. --exp_name 을 주면 위 경로 대신 <out_dir>/<exp_name>_<시각>/.
 
 한 케이스의 흐름
   1. context[0] + question 으로 시작한다 (close 이면 doctor_llm 과 sub_answer_llm 이 선택지도 본다)
@@ -56,9 +75,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from collections import Counter
@@ -69,7 +90,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import llm_client                                              # noqa: E402
-from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, load_cases, resolve_data_path   # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, folder_tag, load_cases, resolve_data_path   # noqa: E402
 
 
 def parse_args():
@@ -96,6 +117,13 @@ def parse_args():
     g.add_argument("--patient_temperature", type=float, default=0.0)
     g.add_argument("--sub_answer_temperature", type=float, default=0.0)
     g.add_argument("--max_calls_per_case", type=int, default=400, help="모델(역할)별 케이스당 호출 상한")
+    g.add_argument("--n_parallel", type=int, default=None,
+                   help="동시에 진행할 케이스 수. 기본: API 모델·mock 은 8, 로컬 모델이 하나라도 있으면 4 "
+                        "(로컬 모델은 생성 요청을 이 수만큼 묶어 배치로 디코딩). 1 이면 케이스를 차례로 진행")
+    g.add_argument("--n_inner", type=int, default=None,
+                   help="한 케이스 안에서 동시에 보낼 LLM 호출 수 (새 질문들의 환자 응답, 후보들의 확신도 등 서로 독립인 호출). "
+                        "기본: API 모델·mock 은 4 (--use_answer sampling 은 8), 로컬 모델은 1. API 모델은 요청이 최대 "
+                        "n_parallel × n_inner 개까지 동시에 나간다")
     g.add_argument("--backend", choices=["auto", "api", "hf"], default="auto",
                    help="auto: 모델 이름이 별칭·org/name·폴더이면 로컬(hf), 아니면 API / api, hf: 세 역할 모두 그 방식")
     g.add_argument("--device", default=None,
@@ -105,8 +133,13 @@ def parse_args():
                    help="로컬 모델: 모델 저장소의 코드를 실행해 불러옴 (Phi-3-small 에 필요)")
     g.add_argument("--attn_implementation", default=None, help="로컬 모델: 예) flash_attention_2, eager")
     g.add_argument("--seed", type=int, default=0, help="로컬 모델의 표본 추출 seed")
+    g.add_argument("--test_turn_idx", type=int, default=0,
+                   help="같은 설정을 여러 번 반복할 때 몇 번째 반복인지 (1부터. run_shell.sh 의 TEST_TURN 반복이 넘긴다). "
+                        "결과 폴더 이름에 _t<번호> 가 붙고 로컬 모델의 seed 는 --seed + (번호 - 1) 이 된다. 0 이면 반복 표시 없음")
     g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (API 키 불필요)")
     g.add_argument("--mock_no_logprobs", action="store_true", help="--mock 에서 logprobs 미지원 상황을 흉내 냄")
+    g.add_argument("--mock_delay", type=float, default=0.0,
+                   help="--mock 에서 호출마다 쉬는 시간(초). API 의 응답 지연을 흉내 내 병렬 실행의 속도를 점검할 때")
 
     g = ap.add_argument_group("Value_of_answer")
     g.add_argument("--max_turn", type=int, default=10)
@@ -194,6 +227,12 @@ def parse_args():
     args = ap.parse_args()
     if args.sampling_k < 1:
         ap.error("--sampling_k 는 1 이상이어야 합니다")
+    if args.n_parallel is not None and args.n_parallel < 1:
+        ap.error("--n_parallel 은 1 이상이어야 합니다")
+    if args.n_inner is not None and args.n_inner < 1:
+        ap.error("--n_inner 는 1 이상이어야 합니다")
+    if args.test_turn_idx < 0:
+        ap.error("--test_turn_idx 는 0 이상이어야 합니다")
     if args.state_scale <= 0:
         ap.error("--state_scale 은 0 보다 커야 합니다")
     if args.confidence_metric is None:
@@ -246,6 +285,64 @@ def summarize(records):
     }
 
 
+async def run_cases_async(slots, cases, run_case, emit, progress=None):
+    """케이스를 len(slots) 개씩 동시에 진행한다.
+
+    slots = 케이스 하나를 진행하는 데 쓰는 묶음(VoATask + 호출기 한 벌)의 목록. 케이스는 빈 묶음을 하나 받아 작업 스레드에서
+    run_case(slot, 번호, case, log) 를 돈다 (LLM 호출기가 동기식이고 로컬 모델은 GPU 를 스레드로 나눠 쓸 수 없어, 이벤트 루프는
+    케이스의 시작·끝과 기록 순서만 맡는다). 케이스가 끝나면 그 묶음으로 다음 케이스를 시작하고, 끝난 케이스는
+    emit(run_case 의 반환값, 로그 줄 목록) 으로 케이스 순서대로 넘긴다 (먼저 끝난 뒤쪽 케이스는 메모리에서 차례를 기다린다).
+    progress(끝난 수, 케이스 번호, run_case 의 반환값) 는 케이스가 끝나는 즉시 불린다.
+    run_case 가 올린 예외(설정 오류 등)는 그 케이스 차례에 그대로 다시 올리고, 남은 케이스는 시작하지 않는다."""
+    import hf_client
+    loop = asyncio.get_running_loop()
+    free: asyncio.Queue = asyncio.Queue()
+    for k, slot in enumerate(slots):
+        free.put_nowait((k, slot))
+    n_done = 0
+
+    async def one(i, case):
+        nonlocal n_done
+        k, slot = await free.get()
+        fut = loop.create_future()
+
+        def work():
+            lines: list = []
+            hf_client.register_worker()               # 로컬 모델의 배치 생성기가 진행 중인 케이스 수를 알도록
+            try:
+                out = ("ok", run_case(slot, i + 1, case, lines.append), lines)
+            except BaseException as exc:              # noqa: BLE001  이벤트 루프 쪽에서 다시 올린다
+                out = ("error", exc, lines)
+            finally:
+                hf_client.unregister_worker()
+            try:
+                loop.call_soon_threadsafe(fut.set_result, out)
+            except RuntimeError:                      # 실행이 이미 중단되어 이벤트 루프가 닫힌 뒤
+                pass
+
+        threading.Thread(target=work, name=f"voa-case-{k:03d}", daemon=True).start()
+        try:
+            out = await fut
+        finally:
+            free.put_nowait((k, slot))
+        n_done += 1
+        if progress is not None and out[0] == "ok":
+            progress(n_done, i + 1, out[1])
+        return out
+
+    jobs = [asyncio.ensure_future(one(i, case)) for i, case in enumerate(cases)]
+    try:
+        for job in jobs:
+            status, payload, lines = await job
+            if status == "error":
+                emit(None, lines)
+                raise payload
+            emit(payload, lines)
+    finally:
+        for job in jobs:
+            job.cancel()
+
+
 def main():
     args = parse_args()
     data_path = resolve_data_path(args.data)                 # 결과 폴더를 만들기 전에 파일부터 확인
@@ -267,16 +364,26 @@ def main():
         problem = unsupported_setting(args.question_type, args.confidence_metric, args.confidence_mode)
         if problem:
             raise SystemExit(f"설정 오류: {problem}")
-    # 폴더 이름의 use_answer 자리: patient / guess / q_prob / sampling<k>
+    # 동시 실행 기본값: 로컬 모델은 GPU 하나를 나눠 쓰므로 케이스 수를 적게, 케이스 안의 호출은 차례로
+    any_local = not args.mock and any(is_local(m) for m in (model, patient_model, sub_answer_model))
+    if args.n_parallel is None:
+        args.n_parallel = 4 if any_local else 8
+    if args.n_inner is None:
+        args.n_inner = 1 if any_local else (8 if args.use_answer == "sampling" else 4)
+    seed = args.seed + max(args.test_turn_idx - 1, 0)         # 반복마다 다른 seed (로컬 모델의 표본 추출)
+    # 결과 폴더: <모델>/<use_answer>/voa_<지표>_<모드>_<answer_type>_<데이터>_<question_type>_<n_sub_q>[_inclNR][_t<반복>]_<시각>
+    #   use_answer 자리: patient / guess / q_prob / sampling<k>
     use_tag = args.use_answer + (str(args.sampling_k) if args.use_answer == "sampling" else "")
-    exp = args.exp_name or (f"voa_{data_tag(args.data)}_{args.question_type}_{args.answer_type}_{args.confidence_metric}_"
-                            f"{args.confidence_mode}_{args.n_sub_q}_{use_tag}_"
-                            f"{'inclNR_' if args.include_not_record else ''}{'mock' if args.mock else model_tag}")
+    exp = args.exp_name or (f"{'mock' if args.mock else folder_tag(model_tag)}/{use_tag}/"
+                            f"voa_{args.confidence_metric}_{args.confidence_mode}_{args.answer_type}_"
+                            f"{data_tag(args.data)}_{args.question_type}_{args.n_sub_q}"
+                            f"{'_inclNR' if args.include_not_record else ''}")
     if args.use_answer == "sampling":                         # 질문마다 표본 환자 sampling_k 명에게 묻는다 (재요청 여유 2배)
         need = 2 * args.n_sub_q * args.sampling_k * args.max_turn + 100
         if 0 < args.max_calls_per_case < need:
             args.max_calls_per_case = need
-    run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
+    turn_tag = f"_t{args.test_turn_idx}" if args.test_turn_idx else ""
+    run_dir = Path(args.out_dir) / f"{exp}{turn_tag}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
 
@@ -285,20 +392,32 @@ def main():
         log_fh.write(msg + "\n")
         log_fh.flush()
 
+    # ---- 호출기. 케이스를 동시에 진행하려면 케이스 묶음(slot)마다 호출기가 따로 있어야 한다 (케이스별 호출 수, mock 의 현재 케이스)
     if args.mock:
         from mock_llm import MockLLM
-        doctor = patient = sub_answer = MockLLM(no_logprobs=args.mock_no_logprobs)
+
+        def make_roles():
+            c = MockLLM(no_logprobs=args.mock_no_logprobs, delay=args.mock_delay)
+            return c, c, c
     else:
+        api_base = {}                                         # 모델 → 처음 만든 API 호출기. 그 뒤는 clone() (연결·제약을 공유)
+
         def mk(m, temp):                                      # 역할마다 temperature 가 달라 따로 만든다
             if is_local(m):                                   # 로컬 모델: 같은 모델 id 면 한 벌만 올려 역할끼리 공유 (C-IP 와 같음)
                 shared = hf_client.get_shared_model(m, args.device, args.dtype, args.trust_remote_code,
                                                     args.attn_implementation)
                 return hf_client.HFChatClient(shared, temperature=temp, max_calls_per_case=args.max_calls_per_case)
-            return llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=temp,
-                                        max_calls_per_case=args.max_calls_per_case)
-        doctor = mk(model, args.doctor_temperature)
-        patient = mk(patient_model, args.patient_temperature)
-        sub_answer = mk(sub_answer_model, args.sub_answer_temperature)
+            if m not in api_base:
+                api_base[m] = llm_client.LLMClient(model=m, reasoning_effort=effort, temperature=temp,
+                                                   max_calls_per_case=args.max_calls_per_case)
+                return api_base[m]
+            return api_base[m].clone(temperature=temp)
+
+        def make_roles():
+            return (mk(model, args.doctor_temperature), mk(patient_model, args.patient_temperature),
+                    mk(sub_answer_model, args.sub_answer_temperature))
+    doctor, patient, sub_answer = make_roles()
+    if not args.mock:
         api_clients = [c for c in (doctor, patient, sub_answer) if isinstance(c, llm_client.LLMClient)]
         if api_clients:
             log(f"[env] {args.env_file}: {'loaded ' + str(sorted(loaded)) if loaded else '없음/비어 있음'} | "
@@ -310,10 +429,12 @@ def main():
                 import transformers
             except ImportError:
                 raise SystemExit("로컬 모델에는 torch 와 transformers 가 필요합니다:  pip install -r requirements.txt")
-            transformers.set_seed(args.seed)
+            transformers.set_seed(seed)
             for shared in local_models.values():              # 케이스를 시작하기 전에 모델부터 올린다
                 shared.load()
                 log(f"[hf] {shared.name} | device={shared.device} | transformers {transformers.__version__}")
+    else:
+        local_models = {}
     roles = {"doctor": doctor, "patient": patient, "sub_answer": sub_answer}
     backends = {r: getattr(c, "backend", "mock" if args.mock else "api") for r, c in roles.items()}
 
@@ -323,17 +444,25 @@ def main():
     except ValueError as e:                                   # 쓸 수 없는 설정 조합 (예: API 모델에 logit)
         raise SystemExit(f"설정 오류: {e}")
     cases = load_cases(str(data_path), args.limit, args.ids)
+    n_par = max(1, min(args.n_parallel, len(cases)))          # 실제로 동시에 진행하는 케이스 수
+    slots = [task] + [voa_method.VoATask(args, *make_roles()) for _ in range(n_par - 1)]
+    if n_par > 1:
+        for shared in local_models.values():
+            shared.enable_batching(n_par)
+            log(f"[hf] 배치 생성: 케이스 {n_par}개를 동시에 진행하고 생성 요청을 최대 {n_par}개씩 묶어 디코딩")
     log(f"[data] {data_path}")
     if args.use_answer == "sampling":
-        task.sampler = voa_method.PatientSampler(load_cases(str(sampling_path), args.sampling_limit), str(sampling_path),
-                                                 max_df=args.sampling_max_df)
+        sampler = voa_method.PatientSampler(load_cases(str(sampling_path), args.sampling_limit), str(sampling_path),
+                                            max_df=args.sampling_max_df)
+        for slot in slots:                                    # 읽기만 하므로 케이스 묶음들이 함께 쓴다
+            slot.sampler = sampler
         if not len(task.sampler):
             raise SystemExit(f"sampling_data 에 context 가 있는 케이스가 없습니다: {sampling_path}")
         log(f"[sampling] {sampling_path} ({len(task.sampler)}명) | sampling_k={args.sampling_k} | 비교에서 뺀 흔한 단어 "
             f"{len(task.sampler.common)}개 (max_df={args.sampling_max_df}) | 케이스당 호출 상한 {args.max_calls_per_case}")
         if sampling_path == data_path:
             log("[sampling] sampling_data 가 테스트 데이터와 같은 파일입니다: 첫 문장이 같은 환자(본인)는 표본에서 뺍니다")
-    log(f"[run] {exp} | doctor={doctor.model} (T={args.doctor_temperature}) patient={patient.model} "
+    log(f"[run] {exp}{turn_tag} | doctor={doctor.model} (T={args.doctor_temperature}) patient={patient.model} "
         f"(T={args.patient_temperature}) sub_answer={sub_answer.model} (T={args.sub_answer_temperature}) "
         f"reasoning_effort={(effort or '-') if 'api' in backends.values() else '-'} | cases={len(cases)} | "
         f"question_type={args.question_type} "
@@ -342,38 +471,76 @@ def main():
         + (f"(p: {task.entropy_source})" if task.confidence_mode == "entropy" else "")
         + (f" state_tau={args.state_tau} state_scale={args.state_scale} js_floor={args.js_floor}"
            if args.confidence_metric == "state_js" else "")
-        + (" include_not_record=True" if args.include_not_record else ""))
+        + (" include_not_record=True" if args.include_not_record else "")
+        + f" | n_parallel={n_par} n_inner={task.n_inner}"
+        + (f" test_turn_idx={args.test_turn_idx}" if args.test_turn_idx else "")
+        + (f" seed={seed}" if local_models else ""))
     uses_logit = task.confidence_mode == "logit" or (task.confidence_mode == "entropy" and task.entropy_source == "logit")
     if uses_logit and cases:                                  # C-IP 방식: 어떤 토큰의 logit 을 읽는지 남긴다
         import voa_prompts
         ids = {k: sub_answer.shared.class_token_id(voa_prompts.CIP_ANSWER_PREFILL, k) for k in cases[0]["options"]}
         log(f"[hf] C-IP 방식 확률: prefill {voa_prompts.CIP_ANSWER_PREFILL!r} 뒤 선택지 글자 토큰 id {ids}")
 
+    def run_case(slot, i, case, log):
+        """한 케이스 → (기록, 오류 추적 문자열). 케이스 안의 오류는 기록으로 남기고 다음 케이스로 넘어간다.
+        모든 케이스에서 반복될 설정 문제(UseAnswerUnavailable)만 그대로 올려 실행을 멈춘다."""
+        log(f"\n=== [{i}/{len(cases)}] id={case['id']} | {case['initial_info']}")
+        log(f"  question: {case['question']}")
+        log(f"  options: {case['options']}  (gold: {case['answer_idx']}. {case['answer']})")
+        try:
+            return voa_method.converse_voa(slot, case, log), ""
+        except voa_method.UseAnswerUnavailable as e:
+            log(f"  !! 설정 오류: {e}")
+            raise
+        except (Exception, llm_client.BudgetExceeded) as e:   # 한 케이스 실패가 전체를 멈추지 않게
+            log(f"  !! 실패: {type(e).__name__}: {e}")
+            return {"id": case["id"], "method": "value_of_answer", "target": case["answer"],
+                    "answer_idx": case["answer_idx"], "error": f"{type(e).__name__}: {e}",
+                    "stop_reason": "error", "correct": False,
+                    "selected_qa": [], "notes": list(slot.notes)}, traceback.format_exc()
+
     t0, records = time.time(), []
     with open(run_dir / "dialogues.jsonl", "w", encoding="utf-8") as out:
-        for i, case in enumerate(cases, 1):
-            log(f"\n=== [{i}/{len(cases)}] id={case['id']} | {case['initial_info']}")
-            log(f"  question: {case['question']}")
-            log(f"  options: {case['options']}  (gold: {case['answer_idx']}. {case['answer']})")
-            try:
-                rec = voa_method.converse_voa(task, case, log)
-            except voa_method.UseAnswerUnavailable as e:          # 모든 케이스에서 반복될 설정 문제 → 바로 멈춘다
-                log(f"  !! 설정 오류: {e}")
-                raise SystemExit(f"설정 오류: {e}")
-            except (Exception, llm_client.BudgetExceeded) as e:   # 한 케이스 실패가 전체를 멈추지 않게
-                log(f"  !! 실패: {type(e).__name__}: {e}")
-                log_fh.write(traceback.format_exc())
-                rec = {"id": case["id"], "method": "value_of_answer", "target": case["answer"],
-                       "answer_idx": case["answer_idx"], "error": f"{type(e).__name__}: {e}",
-                       "stop_reason": "error", "correct": False,
-                       "selected_qa": [], "notes": list(task.notes)}
+        def save(rec, tb):
+            if tb:
+                log_fh.write(tb)
             records.append(rec)
             out.write(json.dumps(rec, ensure_ascii=False) + "\n")
             out.flush()
 
-    uniq = {id(c): c for c in roles.values()}.values()
+        try:
+            if n_par == 1:                                    # 케이스를 차례로 (로그를 진행하는 대로 바로 찍는다)
+                for i, case in enumerate(cases, 1):
+                    save(*run_case(task, i, case, log))
+            else:
+                def emit(result, lines):                      # 케이스 순서대로 run.log / dialogues.jsonl 에 기록
+                    for line in lines:
+                        log(line)
+                    if result is not None:
+                        save(*result)
+
+                def progress(n_done, i, result):              # 끝나는 대로 화면에만 (기록은 위에서 순서대로)
+                    rec, sec = result[0], time.time() - t0
+                    left = sec / n_done * (len(cases) - n_done)
+                    print(f"  [진행 {n_done}/{len(cases)}] 케이스 {i} (id={rec.get('id')}) "
+                          f"{'오류' if 'error' in rec else 'O' if rec.get('correct') else 'X'} | "
+                          f"{sec / 60:.1f}분 지남, 남은 시간 약 {left / 60:.1f}분", flush=True)
+
+                asyncio.run(run_cases_async(slots, cases, run_case, emit, progress))
+        except voa_method.UseAnswerUnavailable as e:          # 모든 케이스에서 반복될 설정 문제 → 바로 멈춘다
+            raise SystemExit(f"설정 오류: {e}")
+
+    uniq = list({id(c): c for slot in slots for c in slot.clients()}.values())
     stats = {k: sum(c.stats()[k] for c in uniq) for k in ("calls", "prompt_tokens", "completion_tokens")}
+    by_role = {}
+    for r in roles:                                           # 역할별 합계 (케이스 묶음마다 호출기가 따로 있다)
+        by_role[r] = {}
+        for c in {id(getattr(slot, r + "_llm")): getattr(slot, r + "_llm") for slot in slots}.values():
+            for k, v in c.stats().items():
+                by_role[r][k] = by_role[r].get(k, 0) + v
     dropped = {r: sorted(getattr(c, "_disabled", ())) for r, c in roles.items() if getattr(c, "_disabled", None)}
+    batching = {s.name: s.batcher.stats() for s in local_models.values() if s.batcher is not None}
+    elapsed = time.time() - t0
     summary = {"exp_name": exp, "run_dir": str(run_dir), "data_path": str(data_path),
                "model": doctor.model, "patient_model": patient.model, "sub_answer_model": sub_answer.model,
                "backend": backends,
@@ -391,9 +558,15 @@ def main():
                "top_logprobs_used": min(args.top_logprobs, getattr(sub_answer, "max_top_logprobs", None) or args.top_logprobs),
                "logprob_min_tokens": getattr(sub_answer, "logprob_min_tokens", 0),
                **summarize(records),
-               "llm": stats, "llm_by_role": {r: c.stats() for r, c in roles.items()} if not args.mock else None,
+               "llm": stats, "llm_by_role": by_role if not args.mock else None,
                "dropped_params": dropped,                     # 모델이 거부해 빼고 호출한 파라미터 (temperature 등)
-               "elapsed_sec": round(time.time() - t0, 1), "args": vars(args)}
+               # 동시 실행: 케이스 수, 케이스 안의 호출 수, 반복 번호(0 = 반복 표시 없음), 로컬 모델의 seed, 배치 생성 통계
+               "n_parallel": n_par, "n_inner": task.n_inner,
+               "test_turn_idx": args.test_turn_idx, "seed_used": seed,
+               **({"hf_batching": batching} if batching else {}),
+               "elapsed_sec": round(elapsed, 1),
+               "sec_per_case": round(elapsed / len(records), 2) if records else None,
+               "args": vars(args)}
     (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     log("\n================ summary ================")
     skip = {"exp_name", "run_dir", "data_path", "model", "patient_model", "sub_answer_model", "reasoning_effort",
@@ -403,6 +576,8 @@ def main():
             log(f"{k:>34}: {v}")
     if dropped:
         log(f"[주의] 모델이 거부해 빼고 호출한 파라미터: {dropped}")
+    if summary["n_errors"]:
+        log(f"[주의] 오류로 끝난 케이스 {summary['n_errors']}건은 오답으로 집계됩니다 (run.log 의 '!! 실패' 참고)")
     log(f"결과 폴더: {run_dir}")
     log_fh.close()
 

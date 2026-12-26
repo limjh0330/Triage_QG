@@ -122,7 +122,9 @@ get_guesser_response()
 노드 설정에는 손대지 않는다. 현재 노드는 생성자 기본값(`n_extend_layers=-1`, `accumulation=True`, `'avg'`)이고 하위 노드 설정은 `UoTNode.reward` 가 스스로 전파한다 (원본으로 MedDG 를 돌릴 때와 같은 상태).
 `paper_reward.py` 는 논문 식 그대로의 계산으로, `check_reward_example.py` 에서 원본 값과 비교할 때만 쓴다.
 
-## 결과 파일 (`results/uot_<flow>_<Ω>_<answer_type>_<model>_<시각>/`)
+## 결과 파일 (`results/<모델>/uot/uot_<data>_<flow>_<Ω>_<answer_type>_<model>_<시각>/`)
+
+결과는 모델별 폴더 아래에 실험 종류별로 모인다: `results/<모델>/uot/`, `results/<모델>/all_info/`(`test_all_info.py`), `results/<모델>/cip/`(`run_cip_medqa.py`), VoA 는 `results/<모델>/<use_answer>/` (아래 Value_of_answer 절). `<모델>` 은 의사 모델의 짧은 이름이고 `--mock` 은 `mock` 이다. `--test_turn_idx k` 를 주면 폴더 이름의 시각 앞에 `_t<k>` 가 붙는다 (`run_shell.sh` 의 반복).
 
 - `run.log` : 화면 출력과 동일 (턴별 질문 종류, 후보 질문의 reward, 응답, Ω 변화)
 - `dialogues.jsonl` : 케이스별 기록 (`turns[]` 에 `type`(uot/tiebreak/guess), `question`, `answer`, `answer_label`, `omega_before/after`, `candidates`)
@@ -184,6 +186,20 @@ UoT 는 LLM 을 한 번에 하나씩 순서대로 부르므로 이 비용을 호
 | `extract_q_prompt` | 같은 이름 (general.py) | 긴 응답 → 질문만 |
 | `target_check_prompt` | `simulator_prologue` 의 마지막 문장 | 정답 진단, 진단 질문 → `You guessed it. I have X.` / `No.` |
 | (`voa_prompts.py`) `sub_answer_prompt` / `cip_predictor_*` | 없음 (VoA 와 공유) | 초기 정보, 질문/응답, 문제, Ω 선택지 → 선택지별 확률 (`--flow medqa` 최종 답) |
+
+## 여러 실행을 한 번에 (`run_shell.sh`)
+
+데이터 × 모델 × 실험(`all_info` / `voa` / `uot` / `cip`) × voa 조합(`-u` use_answer, `-c` confidence_metric)을 차례로 돌린다. 옵션은 `./run_shell.sh -h`.
+
+```bash
+./run_shell.sh -e voa -d medqa_test -m gpt-6-luna -c "switch_margin js_surprise" --voa_args "--question_type close --n_sub_q 3 --max_turn 10 --answer_type mean_tf --include_not_record"
+./run_shell.sh -e voa -m qwen3.5-9b -j 8 -t 1      # 케이스 8개씩, 반복 없이 한 번
+./run_shell.sh --mock -n 2                          # API·GPU 없이 코드 경로만
+```
+
+- **반복 (`-t` / `--test_turn`, 기본 `TEST_TURN=3`)**: 요청한 실행 하나하나를 3번 되풀이한다. k 번째 반복에는 실행기에 `--test_turn_idx k` 를 넘겨 결과 폴더 이름에 `_t<k>` 가 붙고 seed 가 `--seed + (k - 1)` 이 된다. 로컬 모델은 seed 가 같으면 같은 표본을 뽑으므로 반복마다 seed 를 바꾸고, API 모델은 호출마다 응답이 달라 seed 와 무관하게 반복마다 결과가 다르다. C-IP 는 seed 가 바뀌면 τ 보정도 그 seed 로 다시 한다.
+- **집계**: 반복이 끝나면 성공한 반복들의 지표 평균 ± 표본 표준편차를 요약 표(`results/run_shell_<시각>_summary.tsv`)의 `turn=mean` 줄과 `results/<모델>/<묶음>/<설정>_turns_<시각>.json`(반복별 값 포함)에 남긴다.
+- **병렬 (`-j N`)**: 동시에 진행할 케이스 수를 voa 와 uot 에 같이 넘긴다 (`--voa_parallel`, `--uot_parallel` 로 따로, `--voa_inner` 는 voa 의 케이스 안 동시 호출 수). 주지 않으면 voa 는 실행기 기본값(API 모델 8, 로컬 모델 4), uot 는 1 이다.
 
 ## 파일
 
@@ -381,9 +397,26 @@ gpt-6-luna 에서 확인된 제약 (2026-11-18 실행)
 `--confidence_mode` 를 주지 않으면 sub_answer_llm 이 로컬 모델이고 close 이면 `logit`(C-IP 방식, 아래 절), 그 밖에는 `logprob` 을 쓴다. 실제로 쓴 방식은 `summary.json` 의 `confidence_mode_used` 에 남는다. `verbalized` 는 close 에서는 선택지별 확률을, open 에서는 답과 그 답이 맞을 확률을 JSON 으로 말하게 한다. 모델이 `logprobs` 를 거부하면 자동으로 바꾸지 않고 케이스가 오류로 기록되므로, 그런 모델에는 `--confidence_mode verbalized` 를 직접 준다.
 모델이 `temperature` 를 거부해 빼고 호출한 경우에는 `summary.json` 의 `dropped_params` 에 역할별로 남는다.
 
-### 결과 파일 (`results/voa_<data>_<question_type>_<answer_type>_<metric>_<mode>_<n_sub_q>_<use_answer>_<model>_<시각>/`)
+### 병렬 실행 (`--n_parallel`, `--n_inner`)
 
-`<use_answer>` 자리는 `patient` / `guess` / `q_prob` / `sampling<k>` 이다.
+MedQA test 1,273건을 케이스 하나씩, 호출 하나씩 차례로 돌리면 gpt-6-luna 로 한 실행에 9시간쯤 걸렸다. 지금은 두 층에서 동시에 진행한다.
+
+| 인자 | 하는 일 | 기본값 |
+|---|---|---|
+| `--n_parallel N` | 케이스 N개를 동시에 진행한다 (`run_cases_async`, asyncio). 케이스마다 `VoATask` 와 호출기 한 벌을 따로 쓰고, `run.log` 와 `dialogues.jsonl` 은 케이스 순서대로 기록한다. 화면에는 케이스가 끝나는 대로 `[진행 n/전체]` 줄이 먼저 찍힌다 | API 모델·mock 8, 로컬 모델이 하나라도 있으면 4 |
+| `--n_inner K` | 한 케이스 안에서 서로 독립인 호출 K개를 동시에 보낸다 (`VoATask.pmap`): 새 질문들의 환자 응답, 후보들의 확신도, 가정 응답의 확신도, `q_prob` 의 질문별 확률, `sampling` 의 표본 환자 응답 | API 모델·mock 4 (`sampling` 은 8), 로컬 모델 1 |
+
+- **API 모델**: 요청이 최대 N × K 개까지 동시에 나간다. rate limit(429)에 걸리면 서버가 알려 준 시간(Retry-After)만큼 같은 연결을 쓰는 요청이 모두 함께 쉬고 다시 보낸다 (요청 하나당 12번까지). 그래도 실패한 케이스는 `error` 로 기록되어 오답으로 집계되므로 `summary.json` 의 `n_errors` 가 0 인지 확인하고, 0 이 아니면 N 을 줄인다. 모델이 거부한 파라미터(temperature 등)와 `top_logprobs` 상한은 한 번 알게 되면 모든 케이스가 함께 쓴다.
+- **로컬 모델**: 동시에 진행하는 케이스들의 생성 요청(의사 질문, 환자 응답)을 최대 N개씩 묶어 배치로 디코딩한다 (UoT 의 `--n_parallel` 과 같은 `hf_client` 배치 생성. GPU 메모리가 모자라면 배치를 반으로 나눠 다시 한다). 선택지 확률을 읽는 호출(`logit`, `entropy`, `q_prob`)은 묶지 않고 한 번에 하나씩 계산하므로 그 값은 순차 실행과 같다. 배치 생성은 bs=1 과 수치가 조금 달라 의사 질문·환자 응답의 문장이 순차 실행과 같지는 않다. 한 비교 안에서는 같은 N 을 쓴다.
+- **순차 실행**: `--n_parallel 1 --n_inner 1` 이면 예전과 같은 순서로 하나씩 호출한다. mock 은 병렬이어도 순차와 같은 기록이 나온다.
+- `summary.json` 에 `n_parallel`, `n_inner`, `test_turn_idx`, `seed_used`, `sec_per_case`, (로컬 모델) `hf_batching` 이 남는다.
+- `--mock --mock_delay 0.05` 로 호출 지연을 흉내 내면 API 없이 병렬 실행의 속도를 볼 수 있다 (60건 기준 순차 41.8초, 8 × 4 는 3.2초).
+
+### 결과 파일 (`results/<모델>/<use_answer>/voa_<metric>_<mode>_<answer_type>_<data>_<question_type>_<n_sub_q>[_inclNR][_t<반복>]_<시각>/`)
+
+`<모델>` 은 의사 모델(로컬 모델은 짧은 이름, `--mock` 은 `mock`), `<use_answer>` 자리는 `patient` / `guess` / `q_prob` / `sampling<k>` 이다. `--include_not_record` 이면 `_inclNR`, `--test_turn_idx k` 이면 `_t<k>` 가 붙는다. `--exp_name` 을 주면 이 경로 대신 `results/<exp_name>_<시각>/` 에 쓴다.
+
+`results/` 는 모델 폴더 아래에 묶음 폴더가 놓인다: `patient` · `guess` · `q_prob` · `sampling<k>` (VoA), `all_info`, `uot`, `cip`. 2026-12-26 이전의 실행 폴더는 이 구조로 옮겼고(`results/_reorganized_20261226.tsv` 에 옛 경로 → 새 경로), 이름의 `<mode>` 는 실제로 쓴 방식(`confidence_mode_used`)이다. 끝나지 않았거나 모든 케이스가 오류인 실행은 `<모델>/_incomplete/<use_answer>/` 에 있다. `results/_to_delete/` 는 옮기면서 남은 사본과 빈 폴더라서 지워도 된다.
 
 - `run.log` : 턴별 새 질문과 응답 라벨, 후보별 `Δ`·`after`·예상 정답·확률, 채택된 질문(`*`), 이월·no_recorded 개수
 - `dialogues.jsonl` : 케이스별 기록
@@ -522,7 +555,7 @@ python run_cip_medqa.py --mock --limit 6 --est_limit 60 --cal_limit 60
 - `medqa_train.jsonl` 은 4지선다판(`US/4_options`)의 선택지를 쓴다 (dev / test convo 와 같은 A~D). 원본 5지선다는 `python make_medqa_train.py --n_options 5` → `medqa_train_5options.jsonl`.
 - 비용: `medqa_test` 전체에서 est 환자 응답 생성이 약 83만 번(케이스당 평균 655번), 사후확률 계산도 같은 수다. `--est_resample case --reuse_query_answers` 는 약 15만 번(케이스당 115번)으로 줄지만 est 환자를 턴마다 새로 뽑는 원본과 달라진다.
 
-결과 (`results/cip_<data>_<answer_type>_a<alpha>_e<est 수>_t<max_turn>_<model>_<시각>/`): `summary.json` 에 VoA 와 같은 이름의 지표(`accuracy`, `mean_turns`, `mean_yes` / `mean_no` / `mean_not_recorded` 등)와 C-IP 지표가 있다.
+결과 (`results/<모델>/cip/cip_<data>_<answer_type>_a<alpha>_e<est 수>_t<max_turn>_<model>_<시각>/`): `summary.json` 에 VoA 와 같은 이름의 지표(`accuracy`, `mean_turns`, `mean_yes` / `mean_no` / `mean_not_recorded` 등)와 C-IP 지표가 있다.
 
 | 지표 | 뜻 |
 |---|---|

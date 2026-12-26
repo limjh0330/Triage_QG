@@ -51,14 +51,14 @@ DATA_FILE = ROOT / "dataset" / "medqa_test_convo.jsonl"
 DATA_NAME = "MedQA test"
 
 MODELS = {
-    "gpt-6-luna": dict(vosa="voa_medqa_test_close_switch_margin_auto_3_inclNR_gpt-6-luna_20261209_133316",
-                       uot="uot_medqa_test_medqa_options_mean_tf_inclNR_gpt-6-luna_20261208_153152",
-                       full="allinfo_medqa_test_all_close_gpt-6-luna_20261208_150943", reader="top-5 logprob (API)"),
-    "Llama-3.1-8B": dict(vosa="voa_medqa_test_close_switch_margin_auto_3_inclNR_llama-3.1-8b_20261207_131523",
-                         uot="uot_medqa_test_medqa_options_mean_tf_inclNR_llama-3.1-8b_20261208_110249",
-                         full="allinfo_medqa_test_all_close_llama-3.1-8b_20261209_121358", reader="full logit (local)"),
-    "Qwen2.5-7B": dict(vosa="voa_medqa_test_close_switch_margin_auto_3_inclNR_qwen2.5-7b_20261207_231841", uot=None,
-                       full="allinfo_medqa_test_all_close_qwen2.5-7b_20261209_121546", reader="full logit (local)"),
+    "gpt-6-luna": dict(vosa="gpt-6-luna/patient/voa_switch_margin_logprob_mean_tf_medqa_test_close_3_inclNR_20261209_133316",
+                       uot="gpt-6-luna/uot/uot_medqa_test_medqa_options_mean_tf_inclNR_gpt-6-luna_20261208_153152",
+                       full="gpt-6-luna/all_info/allinfo_medqa_test_all_close_gpt-6-luna_20261208_150943", reader="top-5 logprob (API)"),
+    "Llama-3.1-8B": dict(vosa="llama-3.1-8b/patient/voa_switch_margin_logit_mean_tf_medqa_test_close_3_inclNR_20261207_131523",
+                         uot="llama-3.1-8b/uot/uot_medqa_test_medqa_options_mean_tf_inclNR_llama-3.1-8b_20261208_110249",
+                         full="llama-3.1-8b/all_info/allinfo_medqa_test_all_close_llama-3.1-8b_20261209_121358", reader="full logit (local)"),
+    "Qwen2.5-7B": dict(vosa="qwen2.5-7b/patient/voa_switch_margin_logit_mean_tf_medqa_test_close_3_inclNR_20261207_231841", uot=None,
+                       full="qwen2.5-7b/all_info/allinfo_medqa_test_all_close_qwen2.5-7b_20261209_121546", reader="full logit (local)"),
 }
 
 MAX_K = 10                       # 채택된 질문 수 축의 끝 (VoSA 와 UoT 의 max_turn)

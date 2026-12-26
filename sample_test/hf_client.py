@@ -34,6 +34,8 @@ Qwen3.5-9B (Qwen/Qwen3.5-9B)
   Phi-3-small 처럼 원격 코드의 Python·커널 실행 비용이 큰 모델은 디코딩 한 스텝의 시간이 배치 크기와 거의 무관해서
   (RTX PRO 4500 실측: bs=1 70ms, bs=4 73ms) 동시에 진행하는 케이스 수만큼 처리량이 늘어난다.
   배치 연산은 bs=1 과 부동소수점 누적 순서가 달라 greedy 출력이 bs=1 과 자주 갈린다 (실측: 프롬프트 8개 중 5개).
+  logit 을 읽는 호출(class_token_probs, chat_logprobs, score_continuations)은 묶지 않고 요청한 스레드에서 한 번에 하나씩
+  계산한다 (모델·토크나이저는 ``HFModel._lock`` 으로 한 스레드씩만 쓴다). 그래서 그 확률은 순차 실행과 같은 값이다.
 """
 from __future__ import annotations
 
@@ -621,14 +623,15 @@ class _Batcher:
             self._run(batch[half:])
             return
         stop = m.stop_ids()
-        for r, (new_ids, n_prompt) in zip(batch, outs):
-            content: List[int] = []
-            for tid in new_ids:
-                if tid in stop:
-                    break
-                content.append(tid)
-            n_new = min(len(content) + 1, len(new_ids))          # 종료 토큰까지 (bs=1 과 같은 집계)
-            r.result = (m.tokenizer.decode(content, skip_special_tokens=True), n_prompt, n_new)
+        with m._lock:               # 토크나이저는 한 번에 한 스레드만 (작업 스레드가 logit 을 읽으며 인코딩할 수 있다)
+            for r, (new_ids, n_prompt) in zip(batch, outs):
+                content: List[int] = []
+                for tid in new_ids:
+                    if tid in stop:
+                        break
+                    content.append(tid)
+                n_new = min(len(content) + 1, len(new_ids))      # 종료 토큰까지 (bs=1 과 같은 집계)
+                r.result = (m.tokenizer.decode(content, skip_special_tokens=True), n_prompt, n_new)
 
     def _loop(self) -> None:
         while True:
@@ -677,6 +680,7 @@ class HFChatClient:
         self.max_calls_per_case = max_calls_per_case
         self.cache_greedy = cache_greedy
         self._cache: Dict[Tuple[str, int], Tuple[str, int, int]] = {}
+        self._count_lock = threading.Lock()       # 호출 수·토큰 집계 (여러 스레드가 한 호출기를 같이 쓸 때)
         self.n_calls = self.prompt_tokens = self.completion_tokens = 0
         self.case_calls = 0
         self.cache_hits = 0
@@ -693,10 +697,11 @@ class HFChatClient:
         return out
 
     def _count(self, n_prompt: int, n_new: int) -> None:
-        self.n_calls += 1
-        self.case_calls += 1
-        self.prompt_tokens += int(n_prompt)
-        self.completion_tokens += int(n_new)
+        with self._count_lock:
+            self.n_calls += 1
+            self.case_calls += 1
+            self.prompt_tokens += int(n_prompt)
+            self.completion_tokens += int(n_new)
 
     def _check_budget(self) -> None:
         if self.max_calls_per_case and self.case_calls >= self.max_calls_per_case:
@@ -730,8 +735,9 @@ class HFChatClient:
         if m.batcher is not None:                 # 다른 스레드의 요청과 묶어 배치로 생성
             text, n_prompt, n_new = m.batcher.submit(messages, max_new, temp)
         else:
-            new_ids, _, n_prompt = m.generate(messages, max_new, temp)
-            text, n_new = m.tokenizer.decode(self._content_ids(new_ids), skip_special_tokens=True), len(new_ids)
+            with m._lock:                         # 생성과 디코딩을 한 스레드씩 (토크나이저는 동시에 쓰면 오류가 난다)
+                new_ids, _, n_prompt = m.generate(messages, max_new, temp)
+                text, n_new = m.tokenizer.decode(self._content_ids(new_ids), skip_special_tokens=True), len(new_ids)
         self._count(n_prompt, n_new)
         if key is not None:
             self._cache[key] = (text, n_prompt, n_new)
@@ -748,22 +754,23 @@ class HFChatClient:
         self._check_budget()
         m = self.shared.load()
         temp = self.temperature if temperature is None else temperature
-        new_ids, logits, n_prompt = m.generate(messages, max_tokens, temp, want_logits=True)
-        self._count(n_prompt, len(new_ids))
-        tok = m.tokenizer
-        content = self._content_ids(new_ids)
-        positions: List[Dict[str, Any]] = []
-        for tid, step in zip(content, logits):
-            probs = torch.softmax(step, dim=-1)
-            top_p, top_i = torch.topk(probs, min(int(top_logprobs), probs.numel()))
-            top: Dict[str, float] = {}
-            for p, i in zip(top_p.tolist(), top_i.tolist()):
-                piece = tok.decode([i])
-                top[piece] = top.get(piece, 0.0) + float(p)
-            token, prob = tok.decode([tid]), float(probs[tid])
-            top.setdefault(token, prob)
-            positions.append({"token": token, "prob": prob, "top": top})
-        return tok.decode(content, skip_special_tokens=True), positions
+        with m._lock:                             # 생성 + 디코딩 (토크나이저는 한 번에 한 스레드만)
+            new_ids, logits, n_prompt = m.generate(messages, max_tokens, temp, want_logits=True)
+            self._count(n_prompt, len(new_ids))
+            tok = m.tokenizer
+            content = self._content_ids(new_ids)
+            positions: List[Dict[str, Any]] = []
+            for tid, step in zip(content, logits):
+                probs = torch.softmax(step, dim=-1)
+                top_p, top_i = torch.topk(probs, min(int(top_logprobs), probs.numel()))
+                top: Dict[str, float] = {}
+                for p, i in zip(top_p.tolist(), top_i.tolist()):
+                    piece = tok.decode([i])
+                    top[piece] = top.get(piece, 0.0) + float(p)
+                token, prob = tok.decode([tid]), float(probs[tid])
+                top.setdefault(token, prob)
+                positions.append({"token": token, "prob": prob, "top": top})
+            return tok.decode(content, skip_special_tokens=True), positions
 
     def score_continuations(self, messages: List[Dict[str, str]], continuations: Sequence[str],
                             tag: str = "", meta: Optional[dict] = None) -> List[Dict[str, Any]]:
@@ -771,12 +778,13 @@ class HFChatClient:
         반환: 문자열마다 {"text", "logprob": 토큰 로그확률의 합, "tokens": [(토큰, 확률) ...]}. 호출 1번으로 센다."""
         self._check_budget()
         m = self.shared.load()
-        rows, n_prompt = m.continuation_logprobs(messages, continuations)
-        self._count(n_prompt, 0)
-        dec = m.tokenizer.decode
-        return [{"text": text, "logprob": sum(lp for _, lp in row),
-                 "tokens": [(dec([tid]), math.exp(lp)) for tid, lp in row]}
-                for text, row in zip(continuations, rows)]
+        with m._lock:                             # 계산 + 디코딩 (토크나이저는 한 번에 한 스레드만)
+            rows, n_prompt = m.continuation_logprobs(messages, continuations)
+            self._count(n_prompt, 0)
+            dec = m.tokenizer.decode
+            return [{"text": text, "logprob": sum(lp for _, lp in row),
+                     "tokens": [(dec([tid]), math.exp(lp)) for tid, lp in row]}
+                    for text, row in zip(continuations, rows)]
 
     # ------------------------------------------------------------------ C-IP 방식 확률
     def class_token_probs(self, messages: List[Dict[str, str]], prefill: str, classes: Sequence[str],
@@ -794,10 +802,12 @@ class HFChatClient:
         import torch
         self._check_budget()
         m = self.shared.load()
-        logits, n_prompt = m.next_token_logits(messages, prefill)
-        self._count(n_prompt, 0)
         names = list(classes)
-        ids = [m.class_token_id(prefill, c) for c in names]
+        with m._lock:                             # forward + 토큰화·디코딩 (토크나이저는 한 번에 한 스레드만)
+            logits, n_prompt = m.next_token_logits(messages, prefill)
+            ids = [m.class_token_id(prefill, c) for c in names]
+            top_token = m.tokenizer.decode([int(torch.argmax(logits))])
+        self._count(n_prompt, 0)
         if len(set(ids)) != len(ids):
             raise RuntimeError(f"{m.name}: 서로 다른 클래스가 같은 첫 토큰을 씁니다: {dict(zip(names, ids))}")
         index = torch.tensor(ids, dtype=torch.long)
@@ -811,5 +821,5 @@ class HFChatClient:
             "ranks": {c: int((logits > logits[i]).sum().item()) + 1 for c, i in zip(names, ids)},
             "mass": float(torch.exp(torch.logsumexp(logp[index], dim=-1))),
             "token_ids": dict(zip(names, ids)),
-            "top_token": m.tokenizer.decode([int(torch.argmax(logits))]),
+            "top_token": top_token,
         }

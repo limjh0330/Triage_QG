@@ -44,24 +44,24 @@ OUT_DIR = RESULTS / "analysis_voa_models"
 # 표시 이름 → (results 기준 dialogues 경로, 환자 모델, 확률 읽는 방식). 순서 = 색·표 순서 (바꾸면 색도 바뀐다)
 RUNS = {
     "gpt-6-luna": dict(
-        path="voa_medqa_dev_convo.jsonl_close_switch_margin_logprob_3_gpt-6-luna_20261125_164847/dialogues_dig.jsonl",
+        path="gpt-6-luna/patient/voa_switch_margin_logprob_mean_tf_medqa_dev_close_3_20261125_164847/dialogues_dig.jsonl",
         reader="top-5 logprob"),
     "Llama-3.1-8B": dict(
-        path="voa_llama-3.1-8b_dataset/medqa_dev_convo_dig.jsonl_close_switch_margin_logit_3__20261130_120546/dialogues.jsonl",
+        path="llama-3.1-8b/patient/voa_switch_margin_logit_mean_tf_medqa_dig_close_3_20261130_120546/dialogues.jsonl",
         reader="full logit"),
     "Phi-3-small": dict(
-        path="voa_phi-3-small_dataset/medqa_dev_convo_dig.jsonl_close_switch_margin_logit_3__20261130_165810/dialogues.jsonl",
+        path="phi-3-small/patient/voa_switch_margin_logit_mean_tf_medqa_dig_close_3_20261130_165810/dialogues.jsonl",
         reader="full logit"),
     "Qwen2.5-7B": dict(
-        path="voa_qwen2.5-7b_dataset/medqa_dev_convo_dig.jsonl_close_switch_margin_logit_3__20261130_105833/dialogues.jsonl",
+        path="qwen2.5-7b/patient/voa_switch_margin_logit_mean_tf_medqa_dig_close_3_20261130_105833/dialogues.jsonl",
         reader="full logit"),
 }
 # 전체 정보 실행 (test_all_info.py, context=all): 표시 이름 → results 기준 predictions.jsonl.
 # VoA 케이스의 id 만 골라 쓴다 (전체 dev 로 돌린 실행도 그대로 넣으면 된다). gpt-6-luna 는 아직 실행이 없다.
 ALLINFO = {
-    "Llama-3.1-8B": "allinfo_medqa_dig_all_close_llama-3.1-8b_20261202_025930/predictions.jsonl",
-    "Phi-3-small": "allinfo_medqa_dev_all_close_phi-3-small_20261202_024717/predictions.jsonl",
-    "Qwen2.5-7B": "allinfo_medqa_dev_all_close_qwen2.5-7b_20261202_022410/predictions.jsonl",
+    "Llama-3.1-8B": "llama-3.1-8b/all_info/allinfo_medqa_dig_all_close_llama-3.1-8b_20261202_025930/predictions.jsonl",
+    "Phi-3-small": "phi-3-small/all_info/allinfo_medqa_dev_all_close_phi-3-small_20261202_024717/predictions.jsonl",
+    "Qwen2.5-7B": "qwen2.5-7b/all_info/allinfo_medqa_dev_all_close_qwen2.5-7b_20261202_022410/predictions.jsonl",
 }
 DATA_FILE = ROOT / "dataset" / "medqa_dev_convo_dig.jsonl"
 

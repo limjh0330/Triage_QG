@@ -47,8 +47,8 @@ ROOT = HERE.parent
 OUT_DIR = RESULTS / "analysis_gpt6luna_voa_uot"
 
 MODEL_NAME = "gpt-6-luna"
-VOA_RUN = "voa_medqa_dev_convo.jsonl_close_switch_margin_logprob_3_gpt-6-luna_20261125_164847/dialogues.jsonl"
-UOT_RUN = "uot_medqa_dev_convo.jsonl_original_options_mean_tf_gpt-6-luna_20261126_010527/dialogues.jsonl"
+VOA_RUN = "gpt-6-luna/patient/voa_switch_margin_logprob_mean_tf_medqa_dev_close_3_20261125_164847/dialogues.jsonl"
+UOT_RUN = "gpt-6-luna/uot/uot_medqa_dev_convo.jsonl_original_options_mean_tf_gpt-6-luna_20261126_010527/dialogues.jsonl"
 DATA_FILE = ROOT / "dataset" / "medqa_dev_convo.jsonl"
 DIAG_FILE = ROOT / "dataset" / "medqa_dev_convo_dig.jsonl"
 

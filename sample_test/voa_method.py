@@ -39,6 +39,13 @@
       실제 응답이 not_recorded 이면 (--include_not_record 가 아닐 때) 채택하지 않고 no_recorded 목록에 넣는다.
       질문을 묻기 전에 고르므로 answered_q 이월은 없다 (매 턴 n_sub_q 개를 새로 만든다).
 
+동시 호출 (VoATask.n_inner, 실행 인자 --n_inner)
+  한 턴 안에서 서로 독립인 LLM 호출은 결과에 영향을 주지 않으므로 스레드로 동시에 보낸다 (VoATask.pmap):
+    새 질문들의 환자 응답 / 후보(또는 가정 응답)들의 정답 확신도 / q_prob 의 질문별 응답 확률 / sampling 의 표본 환자 응답
+  확신도·표본 응답은 먼저 동시에 계산해 케이스 안의 캐시(_conf_cache, _answer_cache)에 넣어 두고(prefetch_*),
+  그 뒤의 계산과 기록은 순차 실행과 같은 코드가 캐시에서 읽는다. n_inner = 1 이면 예전과 같은 순차 호출이다.
+  케이스 여러 개를 동시에 진행하는 것은 run_voa_medqa.py 가 맡는다 (케이스마다 VoATask 와 호출기를 따로 쓴다).
+
 정답 확신도 (answer_confidence) — EIG / EIS 참고 코드의 get_log_probs 처럼 sub_answer_llm 의 logprobs 를 읽는다
   prior     = sub_answer 프롬프트 + 지금까지의 정보 + question          → 다음 토큰 분포 (t_before)
   posterior = sub_answer 프롬프트 + 지금까지의 정보 + 후보 QA + question → 다음 토큰 분포 (t_after)
@@ -139,6 +146,9 @@ class VoATask:
         self.confidence_mode = mode                      # 실제로 쓰는 방식
         self.top_logprobs = args.top_logprobs
         self.fallback_reason: Optional[str] = None       # auto 에서 logprobs 가 거부된 이유
+        # 케이스 안에서 서로 독립인 LLM 호출을 동시에 보내는 스레드 수 (1 = 순차. pmap 참고)
+        self.n_inner = max(1, int(getattr(args, "n_inner", None) or 1))
+        self._pool = None
         self.case: Optional[dict] = None
         self.notes: List[str] = []
         self._conf_cache: Dict[tuple, dict] = {}
@@ -152,6 +162,18 @@ class VoATask:
 
     def clients(self) -> list:
         return list({id(c): c for c in (self.doctor_llm, self.patient_llm, self.sub_answer_llm)}.values())
+
+    def pmap(self, fn, items) -> list:
+        """items 마다 fn(item) 을 부르고 결과를 같은 순서로 돌려준다. n_inner > 1 이면 스레드로 동시에 부른다.
+        fn 안에서 다시 pmap 을 부르지 않는다 (같은 스레드 묶음을 겹쳐 쓰면 서로 기다리게 된다).
+        오류가 나면 앞쪽 항목의 오류를 그대로 올린다 (BudgetExceeded 포함)."""
+        items = list(items)
+        if self.n_inner <= 1 or len(items) <= 1:
+            return [fn(x) for x in items]
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._pool = ThreadPoolExecutor(max_workers=self.n_inner, thread_name_prefix="voa-inner")
+        return list(self._pool.map(fn, items))
 
     def start_case(self, case: dict) -> None:
         self.case = case
@@ -562,6 +584,13 @@ def answer_confidence(task: VoATask, info) -> dict:
     return conf
 
 
+def prefetch_confidence(task: VoATask, infos) -> None:
+    """정보 여러 개의 확신도를 미리 동시에 계산해 캐시에 넣는다 (task.pmap). 그 뒤의 answer_confidence 는 캐시에서 읽는다.
+    n_inner = 1 이면 순서대로 한 번씩 계산하므로 호출 순서·횟수가 예전과 같다."""
+    todo = [key for key in dict.fromkeys(tuple(i) for i in infos) if key not in task._conf_cache]
+    task.pmap(lambda key: answer_confidence(task, list(key)), todo)
+
+
 # ---------------------------------------------------------------------- 논문별 지표: 선택지 확률의 변화량 (close)
 def _floored(probs: Dict[str, float], floor: float) -> Dict[str, float]:
     """확률을 floor 이상으로 올린 뒤 다시 정규화한다 (KL 이 확률 0 에서 발산하지 않게)."""
@@ -889,11 +918,10 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
             log(f"  [{t}] doctor_llm 이 새 질문을 만들지 못했고 이월된 질문도 없음 → 종료")
             break
 
-        # ---- 3. 새 질문마다 환자 응답 (t_qa)
-        t_qa = []
-        for q in gen["questions"]:
-            a, label = get_patient_response(task, q)
-            t_qa.append({"question": q, "answer": a, "label": label})
+        # ---- 3. 새 질문마다 환자 응답 (t_qa). 질문끼리 독립이라 동시에 묻는다 (n_inner)
+        t_qa = [{"question": q, "answer": a, "label": label}
+                for q, (a, label) in zip(gen["questions"],
+                                         task.pmap(lambda q: get_patient_response(task, q), gen["questions"]))]
         all_qa += t_qa
         carried = list(answered_q)
         # 후보 = 이월된 answered_q + 이번 턴에 환자가 기록을 보고 답한(yes/no) 질문
@@ -906,7 +934,8 @@ def converse_voa(task: VoATask, case: dict, log) -> dict:
                 if x["label"] == "other":
                     task.notes.append(f"Yes/No 로 시작하지 않은 응답 → 후보에서 제외: {x['question']}")
 
-        # ---- 4. 후보마다 정답 확신도 변화 (delta_of_confidence)
+        # ---- 4. 후보마다 정답 확신도 변화 (delta_of_confidence). 확신도는 먼저 동시에 계산해 둔다 (n_inner)
+        prefetch_confidence(task, [info + [(c["question"], c["answer"])] for c in candidates])
         rows = []
         for c in candidates:
             after = answer_confidence(task, info + [(c["question"], c["answer"])])
@@ -1224,11 +1253,40 @@ def answer_weights(task: VoATask, info, question: str) -> Tuple[Dict[str, float]
     """이 질문에 응답 종류별 응답이 나올 가중치 (합 1) 와 그 근거."""
     if task.use_answer == "guess":
         return _uniform(answer_labels(task)), {}
+    if task.use_answer not in ("q_prob", "sampling"):
+        raise ValueError(f"answer_weights: use_answer={task.use_answer}")
+    key = ("weights", tuple(info), question)                    # 같은 (정보, 질문) 은 케이스 안에서 한 번만 계산한다
+    if key not in task._answer_cache:
+        fn = q_prob_weights if task.use_answer == "q_prob" else sampling_weights
+        task._answer_cache[key] = fn(task, info, question)
+    return task._answer_cache[key]
+
+
+def prefetch_expected(task: VoATask, info, questions: List[str]) -> None:
+    """expected_candidate 가 쓸 LLM 호출을 질문들에 걸쳐 미리 동시에 보낸다 (task.pmap. 결과는 케이스 안의 캐시에).
+
+      1) 응답 종류의 가중치: q_prob 는 질문별 응답 확률, sampling 은 (표본 환자, 질문) 마다의 응답
+      2) 가정 응답을 더한 정보의 확신도: 가중치가 0 보다 크고 정보에 들어가는 응답 종류만
+    n_inner = 1 이면 아무것도 하지 않는다 (expected_candidate 가 예전 순서대로 부른다)."""
+    if task.n_inner <= 1:
+        return
     if task.use_answer == "q_prob":
-        return q_prob_weights(task, info, question)
-    if task.use_answer == "sampling":
-        return sampling_weights(task, info, question)
-    raise ValueError(f"answer_weights: use_answer={task.use_answer}")
+        todo = [q for q in questions if ("weights", tuple(info), q) not in task._answer_cache]
+        for q, res in zip(todo, task.pmap(lambda q: q_prob_weights(task, info, q), todo)):
+            task._answer_cache[("weights", tuple(info), q)] = res
+    elif task.use_answer == "sampling":
+        pairs = [(row, q) for q in questions for row, _ in sampled_patients(task, info)
+                 if ("answer", row["id"], q) not in task._answer_cache]
+        answers = task.pmap(lambda rq: get_patient_response(task, rq[1], record=rq[0]["record"],
+                                                            tag="voa_sample_patient"), pairs)
+        for (row, q), res in zip(pairs, answers):
+            task._answer_cache[("answer", row["id"], q)] = res
+    infos = []
+    for q in questions:
+        weights, _ = answer_weights(task, info, q)              # 위에서 채운 캐시에서 읽는다 (guess 는 계산만)
+        infos += [info + [(q, HYPOTHETICAL_ANSWER[label])] for label, w in weights.items()
+                  if w > 0 and (label != "not_recorded" or task.include_not_record)]
+    prefetch_confidence(task, infos)
 
 
 def expected_candidate(task: VoATask, info, before: dict, question: str) -> dict:
@@ -1288,7 +1346,8 @@ def converse_voa_expected(task: VoATask, case: dict, log) -> dict:
             log(f"  [{t}] doctor_llm 이 새 질문을 만들지 못함 → 종료")
             break
 
-        # ---- 3. 질문마다 묻기 전의 평가 (응답 종류별 가중치 × 가정 응답의 delta)
+        # ---- 3. 질문마다 묻기 전의 평가 (응답 종류별 가중치 × 가정 응답의 delta). LLM 호출은 먼저 동시에 보낸다 (n_inner)
+        prefetch_expected(task, info, gen["questions"])
         rows = [expected_candidate(task, info, before, q) for q in gen["questions"]]
         best = max(rows, key=lambda r: r["delta_of_confidence"])            # 동률이면 먼저 나온 질문
         t_before_confidence = confidence_delta(before, before, metric, task.metric_params)[0]

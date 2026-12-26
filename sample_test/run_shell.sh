@@ -11,7 +11,9 @@
 #   ./run_shell.sh -e voa -- --min_turn 2             # '--' 뒤의 인자는 모든 실행기에 그대로 넘김
 #   ./run_shell.sh -e voa -u "patient guess q_prob" -c "switch_margin js_surprise"   # voa 를 3 × 2 = 6 조합으로
 #   ./run_shell.sh -e "all_info voa" -c "js_surprise state_js"     # voa 만 metric 별로 두 번, all_info 는 한 번
-#   ./run_shell.sh -e uot -m phi-3-small -j 8         # uot 케이스 8개를 동시에 진행 (로컬 모델은 배치 디코딩)
+#   ./run_shell.sh -e uot -m phi-3-small -j 8         # 케이스 8개를 동시에 진행 (voa / uot. 로컬 모델은 배치 디코딩)
+#   ./run_shell.sh -e voa -d medqa_test -m gpt-6-luna -j 16 -c "switch_margin js_surprise"   # API 모델을 케이스 16개씩
+#   ./run_shell.sh -e voa -t 1                        # 반복 없이 한 번만 (기본은 같은 실행을 TEST_TURN=3 번 반복)
 #   ./run_shell.sh -e cip -d medqa_test -m llama-3.1-8b   # C-IP baseline (est=medqa_train, cal=medqa_dev. 로컬 모델만)
 #   ./run_shell.sh --mock -n 2                        # API·GPU 없이 세 실행기의 코드 경로만 점검
 #   ./run_shell.sh --dry_run                          # 실행할 명령만 출력
@@ -36,11 +38,21 @@
 #   값은 실행 전에 run_voa_medqa.py 의 선택지로 확인한다. 실행기가 거부하는 조합(예: mean 과 logit 모드)은 그 실행만 실패로
 #   남기고 다음 조합으로 넘어간다. 요약 표의 setting 열에 조합이 남는다. '--' 뒤에 같은 인자를 주면 그 값이 조합보다 우선한다.
 #
-# uot 병렬 (-j / --uot_parallel): run_uot_medqa.py 의 --n_parallel. 로컬 모델은 동시에 진행하는 케이스들의 생성 요청을
-#   묶어 배치로 디코딩해 훨씬 빠르다. 배치 연산은 bs=1 과 수치가 조금 달라 -j 1 과 출력이 같지는 않다. 1 이면 기존과 같은 순차 실행.
+# 반복 (-t / --test_turn, 기본 TEST_TURN=3): 요청한 실행(데이터 × 모델 × 실험 × voa 조합) 하나하나를 이 횟수만큼 되풀이한다.
+#   k 번째 반복에는 실행기에 --test_turn_idx k 를 넘긴다 → 결과 폴더 이름에 _t<k> 가 붙고 seed 가 (기본 seed + k - 1) 이 된다
+#   (로컬 모델은 seed 가 같으면 같은 표본을 뽑으므로 반복마다 바꾼다. API 모델은 호출마다 응답이 달라 seed 와 무관하다).
+#   반복이 끝나면 성공한 반복들의 지표 평균 ± 표준편차를 요약 표의 turn=mean 줄과
+#   <결과 폴더 묶음>/<설정>_turns_<시각>.json 에 남긴다. -t 1 이면 반복 표시 없이 한 번만 돈다.
 #
-# 결과: 실행마다 각 실행기가 results/<exp>_<시각>/ 을 만든다. 이 스크립트는 전체 출력을
-# results/run_shell_<시각>.log 에, 실행별 결과 요약 표를 results/run_shell_<시각>_summary.tsv 에 남긴다.
+# 병렬 (-j / --parallel): 동시에 진행할 케이스 수. voa (run_voa_medqa.py --n_parallel) 와 uot (run_uot_medqa.py --n_parallel)
+#   에 같이 넘긴다. 따로 주려면 --voa_parallel / --uot_parallel, voa 의 케이스 안 동시 호출 수는 --voa_inner (--n_inner).
+#   주지 않으면 voa 는 실행기 기본값(API 모델 8, 로컬 모델 4), uot 는 1(순차)이다.
+#   로컬 모델은 동시에 진행하는 케이스들의 생성 요청을 묶어 배치로 디코딩해 훨씬 빠르다. 배치 연산은 bs=1 과 수치가 조금 달라
+#   -j 1 과 출력이 같지는 않다. API 모델은 요청을 동시에 보내고, rate limit 에 걸리면 서버가 알려 준 시간만큼 함께 쉰다.
+#
+# 결과: 실행마다 각 실행기가 results/<모델>/<묶음>/<exp>[_t<반복>]_<시각>/ 을 만든다.
+#   <묶음> = voa 는 use_answer (patient / guess / q_prob / sampling<k>), 나머지는 all_info / uot / cip.
+#   이 스크립트는 전체 출력을 results/run_shell_<시각>.log 에, 실행별 결과 요약 표를 results/run_shell_<시각>_summary.tsv 에 남긴다.
 #
 # 스크립트 전체를 main() 안에 두어 bash 가 시작할 때 끝까지 읽는다. 실행 중에 이 파일을 고치거나 서버로 다시 동기화해도
 # 지금 도는 실행은 영향을 받지 않는다 (bash 는 스크립트를 조금씩 읽어, 도중에 파일이 바뀌면 엉뚱한 줄에서 문법 오류가 난다).
@@ -70,7 +82,10 @@ ALL_INFO_ARGS="${ALL_INFO_ARGS:---context all --question_type close}"
 VOA_ARGS="${VOA_ARGS:---question_type close --n_sub_q 3 --max_turn 10 --answer_type mean_tf}"
 UOT_ARGS="${UOT_ARGS:---flow original --candidate_mode options --answer_type mean_tf}"
 CIP_ARGS="${CIP_ARGS:---answer_type mean_tf --max_turn 10 --alpha 0.2}"
+TEST_TURN="${TEST_TURN:-3}"                            # 같은 실행을 반복하는 횟수 (반복마다 --test_turn_idx 1, 2, ...)
 UOT_PARALLEL="${UOT_PARALLEL:-1}"                      # uot 에서 동시에 진행할 케이스 수 (--n_parallel)
+VOA_PARALLEL="${VOA_PARALLEL:-}"                       # voa 에서 동시에 진행할 케이스 수 (--n_parallel). 비우면 실행기 기본값
+VOA_INNER="${VOA_INNER:-}"                             # voa 의 케이스 안 동시 호출 수 (--n_inner). 비우면 실행기 기본값
 # voa 에서 조합으로 돌릴 값 (공백으로 여러 개). 비우면 넘기지 않음 → VOA_ARGS / run_voa_medqa.py 기본값
 VOA_USE_ANSWERS="${VOA_USE_ANSWERS:-}"                 # --use_answer: patient guess q_prob sampling
 VOA_METRICS="${VOA_METRICS:-}"                         # --confidence_metric: python -c "import voa_method; print(voa_method.METRICS)"
@@ -93,7 +108,11 @@ while [ $# -gt 0 ]; do
         --voa_args)         VOA_ARGS="$2"; shift 2 ;;
         --uot_args)         UOT_ARGS="$2"; shift 2 ;;
         --cip_args)         CIP_ARGS="$2"; shift 2 ;;
-        -j|--uot_parallel)  UOT_PARALLEL="$2"; shift 2 ;;
+        -j|--parallel)      UOT_PARALLEL="$2"; VOA_PARALLEL="$2"; shift 2 ;;
+        --uot_parallel)     UOT_PARALLEL="$2"; shift 2 ;;
+        --voa_parallel)     VOA_PARALLEL="$2"; shift 2 ;;
+        --voa_inner)        VOA_INNER="$2"; shift 2 ;;
+        -t|--test_turn)     TEST_TURN="$2"; shift 2 ;;
         -u|--use_answer|--use_answers)               VOA_USE_ANSWERS="$2"; shift 2 ;;
         -c|--confidence_metric|--confidence_metrics) VOA_METRICS="$2"; shift 2 ;;
         --mock)             MOCK=1; shift ;;
@@ -107,6 +126,9 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$MOCK" = 1 ] && MODELS="mock"                       # mock 은 모델과 상관없으므로 실험마다 한 번씩만
+case "$TEST_TURN" in
+    ''|*[!0-9]*|0) echo "--test_turn 은 1 이상의 정수여야 합니다: $TEST_TURN" >&2; return 2 ;;
+esac
 
 for e in $EXPS; do
     script_of "$e" >/dev/null || { echo "알 수 없는 실험: $e  (all_info / voa / uot / cip)" >&2; return 2; }
@@ -135,8 +157,9 @@ trap 'rm -f "$TMP_OUT"' EXIT
 
 log "[run_shell] $(date '+%F %T') | data: $DATASETS | models: $MODELS | exps: $EXPS" \
     "| limit: ${LIMIT:-all} | ids: ${IDS:-all} | patient: ${PATIENT_MODEL:-(=doctor)}" \
-    "| voa use_answer: ${VOA_USE_ANSWERS:-(default)} | voa confidence_metric: ${VOA_METRICS:-(default)}"
-[ "$DRY_RUN" = 1 ] || printf "data\texp\tsetting\tmodel\tstatus\tmetrics\trun_dir\n" > "$SUMMARY_TSV"
+    "| voa use_answer: ${VOA_USE_ANSWERS:-(default)} | voa confidence_metric: ${VOA_METRICS:-(default)}" \
+    "| test_turn: $TEST_TURN | parallel: voa ${VOA_PARALLEL:-(default)} / uot $UOT_PARALLEL"
+[ "$DRY_RUN" = 1 ] || printf "data\texp\tsetting\tmodel\tturn\tstatus\tmetrics\trun_dir\n" > "$SUMMARY_TSV"
 
 N_OK=0; N_FAIL=0; N_SKIP=0
 for data in $DATASETS; do
@@ -164,62 +187,83 @@ for data in $DATASETS; do
         [ "$ua" != - ] && { vargs+=(--use_answer "$ua"); setting="use_answer=$ua"; }
         [ "$cm" != - ] && { vargs+=(--confidence_metric "$cm"); setting="$setting metric=$cm"; }
         setting="${setting# }"
-        cmd=("$PYTHON" "$script" --data "$data" --out_dir "$OUT_DIR")
+        base=("$PYTHON" "$script" --data "$data" --out_dir "$OUT_DIR")
         if [ "$MOCK" = 1 ]; then
-            cmd+=(--mock)
+            base+=(--mock)
         else
-            cmd+=(--model "$model")
-            [ -n "$PATIENT_MODEL" ] && [ "$script" != test_all_info.py ] && cmd+=(--patient_model "$PATIENT_MODEL")
-            [ -n "$DEVICE" ] && cmd+=(--device "$DEVICE")
-            [ -n "$DTYPE" ] && cmd+=(--dtype "$DTYPE")
+            base+=(--model "$model")
+            [ -n "$PATIENT_MODEL" ] && [ "$script" != test_all_info.py ] && base+=(--patient_model "$PATIENT_MODEL")
+            [ -n "$DEVICE" ] && base+=(--device "$DEVICE")
+            [ -n "$DTYPE" ] && base+=(--dtype "$DTYPE")
             # shellcheck disable=SC2207
-            margs=($(model_args_of "$model")); [ ${#margs[@]} -gt 0 ] && cmd+=("${margs[@]}")
+            margs=($(model_args_of "$model")); [ ${#margs[@]} -gt 0 ] && base+=("${margs[@]}")
         fi
-        [ -n "$LIMIT" ] && cmd+=(--limit "$LIMIT")
+        [ -n "$LIMIT" ] && base+=(--limit "$LIMIT")
         # shellcheck disable=SC2206
-        [ -n "$IDS" ] && cmd+=(--ids $IDS)
+        [ -n "$IDS" ] && base+=(--ids $IDS)
         # shellcheck disable=SC2207
-        eargs=($(exp_args_of "$e")); [ ${#eargs[@]} -gt 0 ] && cmd+=("${eargs[@]}")
-        [ ${#vargs[@]} -gt 0 ] && cmd+=("${vargs[@]}")          # VOA_ARGS 뒤에 붙여 조합 값이 우선
-        [ ${#EXTRA[@]} -gt 0 ] && cmd+=("${EXTRA[@]}")
+        eargs=($(exp_args_of "$e")); [ ${#eargs[@]} -gt 0 ] && base+=("${eargs[@]}")
+        [ ${#vargs[@]} -gt 0 ] && base+=("${vargs[@]}")        # VOA_ARGS 뒤에 붙여 조합 값이 우선
 
-        log ""
-        log "################ [$e] data=$data model=$model${setting:+ | $setting}"
-        log "\$ $(printf '%q ' "${cmd[@]}")"
         if [ "$script" = run_cip_medqa.py ] && [ "$MOCK" != 1 ] && ! is_local_model "$model"; then
+            log ""
+            log "################ [$e] data=$data model=$model${setting:+ | $setting}"
             log "[run_shell] 건너뜀: cip 의 predictor 는 로컬 모델이어야 함 (전체 logit 필요): $model"
             N_SKIP=$((N_SKIP + 1))
-            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" \
+            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" "-" \
                 "skip(api-model)" "-" "-" >> "$SUMMARY_TSV"
             continue
         fi
         if [ -n "$missing" ]; then
+            log ""
+            log "################ [$e] data=$data model=$model${setting:+ | $setting}"
             log "[run_shell] 건너뜀: $model 에 필요한 패키지가 없음:$missing  →  pip install$missing"
             N_SKIP=$((N_SKIP + 1))
-            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" \
+            [ "$DRY_RUN" = 1 ] || printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" "-" \
                 "skip(no:${missing# })" "-" "-" >> "$SUMMARY_TSV"
             continue
         fi
-        [ "$DRY_RUN" = 1 ] && continue
 
-        start=$(date +%s)
-        "${cmd[@]}" 2>&1 | tee "$TMP_OUT"
-        rc=${PIPESTATUS[0]}
-        cat "$TMP_OUT" >> "$MASTER_LOG"
-        run_dir="$(grep '결과 폴더: ' "$TMP_OUT" | tail -1 | sed 's/^.*결과 폴더: //')"
-        metrics="-"
-        if [ "$rc" = 0 ] && [ -n "$run_dir" ] && [ -f "$run_dir/summary.json" ]; then
-            status=ok; N_OK=$((N_OK + 1))
-            metrics="$(metric_of "$run_dir/summary.json")"
-        else
-            status="fail(rc=$rc)"; N_FAIL=$((N_FAIL + 1))
-        fi
-        log "[run_shell] [$e] data=$data model=$model${setting:+ | $setting} → $status ($(( $(date +%s) - start ))s) $metrics"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" "$status" "$metrics" "${run_dir:--}" \
-            >> "$SUMMARY_TSV"
-        if [ "$status" != ok ] && [ "$STOP_ON_ERROR" = 1 ]; then
-            log "[run_shell] --stop_on_error: 중단"
-            break 4
+        # 같은 실행을 TEST_TURN 번 반복한다. 반복마다 --test_turn_idx (폴더 이름의 _t<번호>, seed + 번호 - 1)
+        turn_dirs=()
+        for turn in $(seq 1 "$TEST_TURN"); do
+            cmd=("${base[@]}")
+            [ "$TEST_TURN" -gt 1 ] && cmd+=(--test_turn_idx "$turn")
+            [ ${#EXTRA[@]} -gt 0 ] && cmd+=("${EXTRA[@]}")
+            turn_label="$turn/$TEST_TURN"
+
+            log ""
+            log "################ [$e] data=$data model=$model${setting:+ | $setting} | turn $turn_label"
+            log "\$ $(printf '%q ' "${cmd[@]}")"
+            [ "$DRY_RUN" = 1 ] && continue
+
+            start=$(date +%s)
+            "${cmd[@]}" 2>&1 | tee "$TMP_OUT"
+            rc=${PIPESTATUS[0]}
+            cat "$TMP_OUT" >> "$MASTER_LOG"
+            run_dir="$(grep '결과 폴더: ' "$TMP_OUT" | tail -1 | sed 's/^.*결과 폴더: //')"
+            metrics="-"
+            if [ "$rc" = 0 ] && [ -n "$run_dir" ] && [ -f "$run_dir/summary.json" ]; then
+                status=ok; N_OK=$((N_OK + 1))
+                metrics="$(metric_of "$run_dir/summary.json")"
+                turn_dirs+=("$run_dir")
+            else
+                status="fail(rc=$rc)"; N_FAIL=$((N_FAIL + 1))
+            fi
+            log "[run_shell] [$e] data=$data model=$model${setting:+ | $setting} | turn $turn_label → $status ($(( $(date +%s) - start ))s) $metrics"
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" "$turn" "$status" "$metrics" \
+                "${run_dir:--}" >> "$SUMMARY_TSV"
+            if [ "$status" != ok ] && [ "$STOP_ON_ERROR" = 1 ]; then
+                log "[run_shell] --stop_on_error: 중단"
+                break 5
+            fi
+        done
+        # 반복 결과의 평균 ± 표준편차 (성공한 반복만). 요약 표의 turn=mean 줄과 <설정>_turns_<시각>.json
+        if [ "$DRY_RUN" != 1 ] && [ "$TEST_TURN" -gt 1 ] && [ ${#turn_dirs[@]} -gt 0 ]; then
+            agg="$(aggregate_of "$TS" "${turn_dirs[@]}")"
+            log "[run_shell] [$e] data=$data model=$model${setting:+ | $setting} | ${#turn_dirs[@]}/$TEST_TURN 회 평균 ± 표준편차: ${agg%%$'\t'*}"
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$data" "$e" "${setting:--}" "$model" "mean" \
+                "ok(${#turn_dirs[@]}/$TEST_TURN)" "${agg%%$'\t'*}" "${agg#*$'\t'}" >> "$SUMMARY_TSV"
         fi
       done
     done
@@ -251,7 +295,7 @@ script_of() {
 exp_args_of() {
     case "$(script_of "$1")" in
         test_all_info.py) echo "$ALL_INFO_ARGS" ;;
-        run_voa_medqa.py) echo "$VOA_ARGS" ;;
+        run_voa_medqa.py) echo "$VOA_ARGS${VOA_PARALLEL:+ --n_parallel $VOA_PARALLEL}${VOA_INNER:+ --n_inner $VOA_INNER}" ;;
         run_uot_medqa.py) echo "$UOT_ARGS --n_parallel $UOT_PARALLEL" ;;
         run_cip_medqa.py) echo "$CIP_ARGS" ;;
     esac
@@ -298,6 +342,37 @@ for k in keys:
     if v is not None:
         out.append(f"{k}={v:.4f}" if isinstance(v, float) else f"{k}={v}")
 print(" ".join(out))
+PY
+}
+
+# 반복 실행들의 summary.json → "지표=평균±표준편차 ..." <탭> 집계 파일 경로.  인자: 시각 실행폴더...
+# 집계 파일은 실행 폴더들이 있는 폴더에 <설정>_turns_<시각>.json 으로 쓴다 (설정 = 폴더 이름에서 _t<번호>_<시각> 을 뗀 것).
+aggregate_of() {
+    "$PYTHON" - "$@" <<'PY'
+import json, re, statistics, sys
+from pathlib import Path
+ts, dirs = sys.argv[1], [Path(d) for d in sys.argv[2:]]
+keys = ["accuracy", "success_rate", "mean_gold_prob", "mean_confidence", "mean_final_confidence", "mean_final_gold_prob",
+        "mean_turns", "mean_turn", "mean_selected_questions", "mean_patient_questions", "mean_questions",
+        "mean_answer_changes", "n_cases", "n_errors", "elapsed_sec"]
+runs = [json.loads((d / "summary.json").read_text(encoding="utf-8")) for d in dirs]
+mean, std, out = {}, {}, []
+for k in keys:
+    vals = [s[k] for s in runs if isinstance(s.get(k), (int, float)) and not isinstance(s.get(k), bool)]
+    if len(vals) != len(runs) or not vals:
+        continue
+    mean[k] = statistics.fmean(vals)
+    std[k] = statistics.stdev(vals) if len(vals) > 1 else 0.0           # 표본 표준편차 (반복 1회면 0)
+    if k in ("accuracy", "success_rate", "mean_gold_prob", "mean_confidence", "mean_selected_questions", "mean_turn",
+             "mean_turns", "mean_questions", "n_errors"):
+        out.append(f"{k}={mean[k]:.4f}±{std[k]:.4f}")
+name = re.sub(r"(_t\d+)?_\d{8}_\d{6}$", "", dirs[0].name)
+path = dirs[0].parent / f"{name}_turns_{ts}.json"
+path.write_text(json.dumps({"setting": name, "n_turns": len(runs), "mean": mean, "std": std,
+                            "per_turn": [{"run_dir": str(d), "test_turn_idx": s.get("test_turn_idx") or (s.get("args") or {}).get("test_turn_idx"),
+                                          **{k: s.get(k) for k in keys if k in s}} for d, s in zip(dirs, runs)]},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
+print(" ".join(out) + f" n={len(runs)}" + "\t" + str(path))
 PY
 }
 

@@ -45,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import llm_client                                              # noqa: E402
-from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, normalize_record, resolve_data_path   # noqa: E402
+from medqa_data import DATA_ROOT, DEFAULT_DATA, data_tag, folder_tag, normalize_record, resolve_data_path   # noqa: E402
 
 
 def parse_args():
@@ -76,6 +76,9 @@ def parse_args():
     g.add_argument("--trust_remote_code", action="store_true", help="로컬 모델: Phi-3-small 에 필요")
     g.add_argument("--attn_implementation", default=None, help="로컬 모델: 예) flash_attention_2, eager")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--test_turn_idx", type=int, default=0,
+                   help="같은 설정을 여러 번 반복할 때 몇 번째 반복인지 (1부터. run_shell.sh 의 TEST_TURN 반복이 넘긴다). "
+                        "결과 폴더 이름에 _t<번호> 가 붙고 seed 는 --seed + (번호 - 1) 이 된다. 0 이면 반복 표시 없음")
     g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (API 키 불필요)")
     g.add_argument("--mock_no_logprobs", action="store_true", help="--mock 에서 logprobs 미지원 상황을 흉내 냄")
 
@@ -178,8 +181,12 @@ def main():
     import hf_client
     local = args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(model))
     model_tag = "mock" if args.mock else (hf_client.short_name(model) if local else model)
-    exp = args.exp_name or f"allinfo_{data_tag(args.data)}_{args.context}_{args.question_type}_{model_tag}"
-    run_dir = Path(args.out_dir) / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
+    args.seed += max(args.test_turn_idx - 1, 0)               # 반복마다 다른 seed
+    # 결과 폴더: <모델>/all_info/allinfo_<데이터>_<context>_<question_type>_<모델>[_t<반복>]_<시각>
+    exp = args.exp_name or (f"{folder_tag(model_tag)}/all_info/"
+                            f"allinfo_{data_tag(args.data)}_{args.context}_{args.question_type}_{model_tag}")
+    turn_tag = f"_t{args.test_turn_idx}" if args.test_turn_idx else ""
+    run_dir = Path(args.out_dir) / f"{exp}{turn_tag}_{datetime.now():%Y%m%d_%H%M%S}"
     run_dir.mkdir(parents=True, exist_ok=True)
     log_fh = open(run_dir / "run.log", "w", encoding="utf-8")
 

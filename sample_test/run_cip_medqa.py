@@ -93,7 +93,7 @@ import llm_client                                              # noqa: E402
 import medqa_prompts as MP                                     # noqa: E402
 import voa_method as V                                         # noqa: E402
 import voa_prompts as P                                        # noqa: E402
-from medqa_data import DATA_ROOT, data_tag, load_cases, resolve_data_path   # noqa: E402
+from medqa_data import DATA_ROOT, data_tag, folder_tag, load_cases, resolve_data_path   # noqa: E402
 
 CIP_DIR = HERE.parent / "Conformal-IP-master" / "src" / "mediq"
 ALPHAS = (0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45)   # scripts/mediq/mediq_conformal_thresholds_*.sh
@@ -137,6 +137,10 @@ def parse_args():
     g.add_argument("--trust_remote_code", action="store_true", help="로컬 모델: Phi-3-small 에 필요")
     g.add_argument("--attn_implementation", default=None, help="로컬 모델: 예) flash_attention_2, eager")
     g.add_argument("--seed", type=int, default=0, help="C-IP 의 seed (원본 스크립트 기본 0). 케이스마다 (seed, id) 로 다시 정한다")
+    g.add_argument("--test_turn_idx", type=int, default=0,
+                   help="같은 설정을 여러 번 반복할 때 몇 번째 반복인지 (1부터. run_shell.sh 의 TEST_TURN 반복이 넘긴다). "
+                        "결과 폴더 이름에 _t<번호> 가 붙고 seed 는 --seed + (번호 - 1) 이 된다. 0 이면 반복 표시 없음"
+                        " (seed 가 달라지면 τ 보정도 그 seed 로 다시 한다)")
     g.add_argument("--max_calls_per_case", type=int, default=0, help="역할별 케이스당 호출 상한 (0 = 없음)")
     g.add_argument("--mock", action="store_true", help="가짜 LLM 으로 실행 (GPU·API 키 불필요. torch 는 필요)")
 
@@ -692,6 +696,7 @@ def summarize(records, max_turn: int) -> dict:
 # ====================================================================== 실행
 def main():
     args = parse_args()
+    args.seed += max(args.test_turn_idx - 1, 0)      # 반복마다 다른 seed (τ 파일 이름과 케이스별 seed 에 그대로 반영된다)
     import hf_client
     if not args.mock and not (args.backend == "hf" or (args.backend == "auto" and hf_client.is_local_model(args.model))):
         raise SystemExit(f"C-IP 의 확률은 전체 어휘 logit 에서 구하므로 predictor(--model)는 로컬 모델이어야 합니다: {args.model}\n"
@@ -762,9 +767,12 @@ def main():
         exp = saved["exp_name"]
         log_fh = open(run_dir / "run.log", "a", encoding="utf-8")
     else:
-        exp = args.exp_name or (f"cip_{data_tag(args.data)}_{args.answer_type}_a{args.alpha}_e{args.n_ent_samples}"
+        # 결과 폴더: <모델>/cip/cip_<데이터>_<answer_type>_a<alpha>_e<표본>_t<max_turn>_<모델>[_t<반복>]_<시각>
+        exp = args.exp_name or (f"{folder_tag(model_tag)}/cip/"
+                                f"cip_{data_tag(args.data)}_{args.answer_type}_a{args.alpha}_e{args.n_ent_samples}"
                                 f"_t{args.max_turn}_{model_tag}")
-        run_dir = out_dir / f"{exp}_{datetime.now():%Y%m%d_%H%M%S}"
+        turn_tag = f"_t{args.test_turn_idx}" if args.test_turn_idx else ""
+        run_dir = out_dir / f"{exp}{turn_tag}_{datetime.now():%Y%m%d_%H%M%S}"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "config.json").write_text(json.dumps({"exp_name": exp, **config}, ensure_ascii=False, indent=2),
                                              encoding="utf-8")

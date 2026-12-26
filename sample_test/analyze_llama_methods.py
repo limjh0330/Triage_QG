@@ -44,10 +44,10 @@ ROOT = HERE.parent
 OUT_DIR = RESULTS / "analysis_llama_voa_uot"
 
 MODEL_NAME = "Llama-3.1-8B"
-VOA_RUN = "voa_llama-3.1-8b_dataset/medqa_dev_convo.jsonl_close_switch_margin_auto_3__20261201_130152/dialogues.jsonl"
-UOT_RUN = "uot_medqa_dev_medqa_options_mean_tf_inclNR_llama-3.1-8b_20261205_120355/dialogues.jsonl"
-FULL_RUN = "allinfo_medqa_dig_all_close_llama-3.1-8b_20261202_025930/predictions.jsonl"
-VOA_REPEAT = "voa_llama-3.1-8b_dataset/medqa_dev_convo_dig.jsonl_close_switch_margin_logit_3__20261130_120546/dialogues.jsonl"
+VOA_RUN = "llama-3.1-8b/patient/voa_switch_margin_logit_mean_tf_medqa_dev_close_3_20261201_130152/dialogues.jsonl"
+UOT_RUN = "llama-3.1-8b/uot/uot_medqa_dev_medqa_options_mean_tf_inclNR_llama-3.1-8b_20261205_120355/dialogues.jsonl"
+FULL_RUN = "llama-3.1-8b/all_info/allinfo_medqa_dig_all_close_llama-3.1-8b_20261202_025930/predictions.jsonl"
+VOA_REPEAT = "llama-3.1-8b/patient/voa_switch_margin_logit_mean_tf_medqa_dig_close_3_20261130_120546/dialogues.jsonl"
 DATA_FILE = ROOT / "dataset" / "medqa_dev_convo.jsonl"
 
 MAX_Q = 30                                   # 질문 예산 축의 끝

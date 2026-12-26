@@ -16,6 +16,8 @@ import json
 import math
 import re
 import zlib
+import threading
+import time
 from itertools import combinations
 from typing import Dict, List, Optional
 
@@ -33,10 +35,12 @@ def _listed(question: str) -> List[str]:
 
 
 class MockLLM:
-    def __init__(self, no_logprobs: bool = False):
+    def __init__(self, no_logprobs: bool = False, delay: float = 0.0):
         self.model = "mock"
         self.no_logprobs = no_logprobs          # True 면 chat_logprobs 가 LogprobsUnsupported (폴백 경로 점검)
+        self.delay = delay                      # 호출마다 쉬는 시간(초). API 의 응답 지연을 흉내 내 병렬 실행을 점검할 때
         self.n_calls = self.case_calls = 0
+        self._lock = threading.Lock()           # 호출 수 집계 (여러 스레드가 동시에 부를 때)
         self.case: Optional[dict] = None
 
     def set_case(self, case: dict) -> None:
@@ -48,9 +52,15 @@ class MockLLM:
     def stats(self) -> Dict[str, int]:
         return {"calls": self.n_calls, "prompt_tokens": 0, "completion_tokens": 0}
 
+    def _count(self) -> None:
+        with self._lock:
+            self.n_calls += 1
+            self.case_calls += 1
+        if self.delay > 0:
+            time.sleep(self.delay)
+
     def chat(self, messages, max_tokens=None, temperature=None, tag="", meta=None) -> str:
-        self.n_calls += 1
-        self.case_calls += 1
+        self._count()
         return getattr(self, "_" + tag)(messages, meta or {})
 
     # ---- 태그별 응답
@@ -154,8 +164,7 @@ class MockLLM:
     def chat_logprobs(self, messages, max_tokens=1, top_logprobs=20, temperature=None, tag="", meta=None):
         if self.no_logprobs:
             raise LogprobsUnsupported("mock: logprobs 미지원")
-        self.n_calls += 1
-        self.case_calls += 1
+        self._count()
         if tag == "voa_q_prob":
             return self._voa_q_prob(messages, meta or {})
         qa = (meta or {}).get("qa", [])

@@ -68,6 +68,11 @@ def data_tag(path: Optional[str] = None) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "data"
 
 
+def folder_tag(name: Optional[str]) -> str:
+    """결과 폴더(모델별 폴더) 이름에 쓸 수 있게 정리한 이름. '/' 처럼 곤란한 문자는 '_' 로 바꾼다."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name or "").strip("_") or "model"
+
+
 def normalize_record(r: dict) -> dict:
     ctx = r.get("context") or []
     if isinstance(ctx, str):
